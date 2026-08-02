@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -32,9 +31,13 @@ struct CacheFileRef<'a> {
 }
 
 pub struct FileCache {
-    /// Wrapped in Mutex so we can `take()` (consume) entries on cache hit
-    /// without cloning. Lock is held only briefly per file.
-    entries: Mutex<HashMap<String, CacheEntry>>,
+    /// Populated from disk in `load` and mutated only via `&mut self` (`put`).
+    /// The scanner walk phase is a read-only user of this map (see
+    /// `get_validated`) and only holds `&self` through an `Arc`. Cache updates
+    /// discovered during the walk are collected out-of-band and applied by the
+    /// caller after `Arc::try_unwrap` restores unique ownership, so no interior
+    /// mutability is required.
+    entries: HashMap<String, CacheEntry>,
     dirty: std::sync::atomic::AtomicBool,
     cache_path: std::path::PathBuf,
 }
@@ -56,7 +59,7 @@ impl FileCache {
             HashMap::new()
         };
         FileCache {
-            entries: Mutex::new(entries),
+            entries,
             dirty: std::sync::atomic::AtomicBool::new(false),
             cache_path,
         }
@@ -64,24 +67,43 @@ impl FileCache {
 
     pub fn disabled() -> Self {
         FileCache {
-            entries: Mutex::new(HashMap::new()),
+            entries: HashMap::new(),
             dirty: std::sync::atomic::AtomicBool::new(false),
             cache_path: std::path::PathBuf::new(),
         }
     }
 
-    /// Check cache for a file. Returns a borrowed CacheEntry clone on hit.
-    /// Kept for tests / external readers; scanner uses `take()` to avoid clones.
+    /// Look up a cache entry by relative path and validate it against the
+    /// on-disk mtime/size. Returns a borrowed `&CacheEntry` on a validated hit.
+    ///
+    /// This is the scanner hot path: it acquires no locks and performs no
+    /// allocations. Callers copy out the fields they need directly from the
+    /// borrowed entry.
+    pub(crate) fn get_validated(
+        &self,
+        rel_path: &str,
+        mtime: SystemTime,
+        size: u64,
+    ) -> Option<&CacheEntry> {
+        let entry = self.entries.get(rel_path)?;
+        let duration = mtime.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        if entry.mtime_secs == duration.as_secs()
+            && entry.mtime_nanos == duration.subsec_nanos()
+            && entry.size == size
+        {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    /// Owning variant of `get_validated`. Kept for tests and any external
+    /// reader that wants an owned copy; the scanner uses the borrowing form
+    /// to avoid cloning the entry's `Vec<String>` fields.
     #[allow(dead_code)]
     pub fn get(&self, rel_path: &str, mtime: SystemTime, size: u64) -> Option<CacheEntry> {
-        let entries = self.entries.lock().unwrap();
-        let entry = entries.get(rel_path)?;
-        let duration = mtime.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-        let mtime_secs = duration.as_secs();
-        let mtime_nanos = duration.subsec_nanos();
-        if entry.mtime_secs == mtime_secs && entry.mtime_nanos == mtime_nanos && entry.size == size
-        {
-            Some(CacheEntry {
+        self.get_validated(rel_path, mtime, size)
+            .map(|entry| CacheEntry {
                 mtime_secs: entry.mtime_secs,
                 mtime_nanos: entry.mtime_nanos,
                 size: entry.size,
@@ -90,33 +112,6 @@ impl FileCache {
                 bundler_groups: entry.bundler_groups.clone(),
                 bundler_require_all: entry.bundler_require_all,
             })
-        } else {
-            None
-        }
-    }
-
-    /// Consume the cache entry on hit (removes from internal map, returns owned CacheEntry).
-    /// This avoids cloning the inner Vec<String>s on the hot path.
-    /// If validation fails, the entry is left in place.
-    pub fn take(&self, rel_path: &str, mtime: SystemTime, size: u64) -> Option<CacheEntry> {
-        let mut entries = self.entries.lock().unwrap();
-        // Validate before removing
-        let entry = entries.get(rel_path)?;
-        let duration = mtime.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-        let mtime_secs = duration.as_secs();
-        let mtime_nanos = duration.subsec_nanos();
-        if entry.mtime_secs != mtime_secs || entry.mtime_nanos != mtime_nanos || entry.size != size
-        {
-            return None;
-        }
-        entries.remove(rel_path)
-    }
-
-    /// Re-insert a previously `take()`n entry back into the cache without marking
-    /// it dirty. Used by the scanner cache-hit path to preserve durability while
-    /// avoiding spurious cache_buf round-trips.
-    pub(crate) fn reinsert(&self, rel_path: String, entry: CacheEntry) {
-        self.entries.lock().unwrap().insert(rel_path, entry);
     }
 
     /// Insert/update a cache entry.
@@ -136,7 +131,7 @@ impl FileCache {
             .unwrap_or_default();
         let mtime_secs = duration.as_secs();
         let mtime_nanos = duration.subsec_nanos();
-        self.entries.lock().unwrap().insert(
+        self.entries.insert(
             rel_path,
             CacheEntry {
                 mtime_secs,
@@ -158,10 +153,9 @@ impl FileCache {
         {
             return;
         }
-        let entries = self.entries.lock().unwrap();
         let cf = CacheFileRef {
             version: CACHE_VERSION,
-            entries: &entries,
+            entries: &self.entries,
         };
         if let Ok(data) = bincode::serialize(&cf) {
             let _ = std::fs::write(&self.cache_path, data);

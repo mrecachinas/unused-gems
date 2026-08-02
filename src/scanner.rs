@@ -1338,15 +1338,17 @@ pub fn scan_source_tree(
                     if is_scannable(&path_str, path) {
                         // Use metadata from DirEntry (avoids redundant stat syscall)
                         let metadata = entry.metadata().ok();
-                        // Fix #9: take() consumes the entry on a validated hit and we
-                        // immediately reinsert it back into the cache map (without marking
-                        // it dirty). This avoids cloning the entry's Vec<String> fields on
-                        // the hot path while preserving the "no spurious updates" contract.
+                        // Fix #13: cache-hit lookup is a lock-free, zero-clone
+                        // borrow from FileCache's internal map. The walk never
+                        // mutates the cache (updates are collected out-of-band
+                        // in `cache_buf` and applied by the caller after
+                        // `Arc::try_unwrap`), so no interior mutability or
+                        // reinsert is required to preserve durability.
                         let cache_hit = if use_cache {
                             if let Some(ref md) = metadata {
                                 let mtime =
                                     md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                                cache_shared.take(&rel_path_cow, mtime, md.len())
+                                cache_shared.get_validated(&rel_path_cow, mtime, md.len())
                             } else {
                                 None
                             }
@@ -1357,25 +1359,19 @@ pub fn scan_source_tree(
                         if let Some(entry) = cache_hit {
                             // Cache hit: reconstruct FileResult + modules without reading file.
                             let rel: Arc<str> = Arc::from(rel_path_cow.as_ref());
-                            // Clone modules so we can both (a) insert into local_modules and
-                            // (b) reinsert the original entry back into the cache map.
-                            let entry_modules = entry.modules.clone();
-                            for m in entry_modules {
+                            for m in &entry.modules {
                                 flush_buf
                                     .local_modules
-                                    .entry(m)
+                                    .entry(m.clone())
                                     .or_default()
                                     .insert(Arc::clone(&rel));
                             }
-                            // Build FileResult by cloning small Vec<String>s; reinsert
-                            // owned entry back into cache so durability is preserved.
                             let file_result = FileResult {
                                 rel_path: rel.to_string(),
                                 requires: entry.requires.clone(),
                                 bundler_groups: entry.bundler_groups.clone(),
                                 bundler_require_all: entry.bundler_require_all,
                             };
-                            cache_shared.reinsert(rel.to_string(), entry);
                             flush_buf.buf.push(file_result);
                         } else {
                             // Cache miss: scan file
@@ -2450,6 +2446,41 @@ mod tests {
         let (results2, updates2) = scan_source_tree(dir.path(), &[], cache2);
         assert!(results2.requires.contains_key("cached_gem"));
         assert!(updates2.is_empty()); // all cache hits
+    }
+
+    #[test]
+    fn scan_source_tree_cache_hit_preserves_entries() {
+        // Regression for #13: the walker must not remove entries from the
+        // cache during read-only cache-hit lookups. If it did, the shared
+        // Arc<FileCache> would be observably mutated by every walker thread
+        // and a subsequent lookup for the same file would miss.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.rb"), "require 'kept_gem'\n").unwrap();
+
+        // Prime cache
+        let cache = std::sync::Arc::new(crate::cache::FileCache::load(dir.path()));
+        let (_, updates) = scan_source_tree(dir.path(), &[], cache);
+        let mut cache_mut = crate::cache::FileCache::load(dir.path());
+        for (rp, mt, sz, reqs, mods, bg, ba) in updates {
+            cache_mut.put(rp, mt, sz, &reqs, mods, &bg, ba);
+        }
+        cache_mut.save();
+
+        // Load once, run two scans against the same Arc<FileCache>.
+        // Both must observe the cache-hit and produce no new updates.
+        let shared = std::sync::Arc::new(crate::cache::FileCache::load(dir.path()));
+        let (res1, up1) = scan_source_tree(dir.path(), &[], std::sync::Arc::clone(&shared));
+        assert!(res1.requires.contains_key("kept_gem"));
+        assert!(
+            up1.is_empty(),
+            "first scan produced updates on a warm cache"
+        );
+        let (res2, up2) = scan_source_tree(dir.path(), &[], std::sync::Arc::clone(&shared));
+        assert!(res2.requires.contains_key("kept_gem"));
+        assert!(
+            up2.is_empty(),
+            "second scan produced updates — cache entry was consumed by first scan"
+        );
     }
 
     // ── Filtered scanner edge cases ──
