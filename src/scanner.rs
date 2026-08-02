@@ -922,12 +922,16 @@ fn scan_gem_bin_filtered(bytes: &[u8], mask: &[bool], results: &mut Vec<String>)
     }
 }
 
-fn scan_modules_filtered_into(
-    bytes: &[u8],
-    mask: &[bool],
-    modules: &mut HashMap<String, HashSet<Arc<str>>>,
-    rel_path: &Arc<str>,
-) {
+/// Byte-level scan for `Uppercase::Namespaced::Module` tokens.
+///
+/// Fix #13 (module collection): each byte-scanner now writes discovered module
+/// names into a **per-file** `HashSet<String>` instead of directly into the
+/// growing thread-local `HashMap<String, HashSet<Arc<str>>>`. The rel_path
+/// association is stitched back in a single O(K) pass in `scan_file` — see
+/// `merge_file_modules_into_thread_map`. This eliminates the previous
+/// cache-miss step that iterated every entry of the growing thread-local map
+/// per file just to figure out which modules the current file contributed.
+fn scan_modules_filtered_into(bytes: &[u8], mask: &[bool], modules: &mut HashSet<String>) {
     let mut i = 0;
     let len = bytes.len();
     while i < len {
@@ -988,12 +992,11 @@ fn scan_modules_filtered_into(
             if match_end > start {
                 let slice = &bytes[start..match_end];
                 if let Ok(name) = std::str::from_utf8(slice) {
-                    // Use entry().or_default() to avoid double lookup;
-                    // rel_path is an Arc<str> so the clone is a refcount bump.
-                    modules
-                        .entry(name.to_string())
-                        .or_default()
-                        .insert(Arc::clone(rel_path));
+                    // HashSet dedupes repeated references within the same file.
+                    // Only allocate the String on first sight of this name.
+                    if !modules.contains(name) {
+                        modules.insert(name.to_string());
+                    }
                 }
             }
             if i <= match_end {
@@ -1143,13 +1146,9 @@ fn strip_inline_comment(s: &str) -> String {
 }
 
 /// Scan for middleware string-literal references (e.g. `config.middleware.use "Bullet::Rack"`)
-/// and insert each quoted module name into `modules`.
-fn scan_middleware_refs(
-    bytes: &[u8],
-    mask: &[bool],
-    modules: &mut HashMap<String, HashSet<Arc<str>>>,
-    rel_path: &Arc<str>,
-) {
+/// and insert each quoted module name into the per-file `modules` set.
+/// See `scan_modules_filtered_into` for the fix #13 rationale.
+fn scan_middleware_refs(bytes: &[u8], mask: &[bool], modules: &mut HashSet<String>) {
     let has_candidate = memmem::find(bytes, b".middleware.").is_some()
         || memmem::find(bytes, b"middleware_stack").is_some()
         || memmem::find(bytes, b"Rack::Builder").is_some();
@@ -1193,11 +1192,11 @@ fn scan_middleware_refs(
                     if let Ok(name) = std::str::from_utf8(&bytes[start..end]) {
                         let name = name.trim();
                         // Only insert if it looks like a module name (starts with uppercase)
-                        if !name.is_empty() && name.as_bytes()[0].is_ascii_uppercase() {
-                            modules
-                                .entry(name.to_string())
-                                .or_default()
-                                .insert(Arc::clone(rel_path));
+                        if !name.is_empty()
+                            && name.as_bytes()[0].is_ascii_uppercase()
+                            && !modules.contains(name)
+                        {
+                            modules.insert(name.to_string());
                         }
                     }
                     i = end + 1;
@@ -1378,31 +1377,30 @@ pub fn scan_source_tree(
                             cache_shared.reinsert(rel.to_string(), entry);
                             flush_buf.buf.push(file_result);
                         } else {
-                            // Cache miss: scan file
-
-                            if let Some(file_result) =
-                                scan_file(&path_str, &dir_ref, &mut flush_buf.local_modules)
-                            {
-                                // Collect new modules added by this file for cache
+                            // Cache miss: scan file. Fix #13: the byte scanners
+                            // now write per-file module names into
+                            // `file_new_modules` directly — no O(M_thread) filter
+                            // over the growing local map.
+                            let mut file_new_modules: Vec<String> = Vec::new();
+                            if let Some(file_result) = scan_file_and_collect_new_modules(
+                                &path_str,
+                                &dir_ref,
+                                &mut flush_buf.local_modules,
+                                &mut file_new_modules,
+                            ) {
+                                // Push cache update using the module names the
+                                // scanner just handed us.
                                 if use_cache {
                                     if let Some(ref md) = metadata {
                                         let mtime = md
                                             .modified()
                                             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                                        let rel_for_filter: Arc<str> =
-                                            Arc::from(file_result.rel_path.as_str());
-                                        let new_modules: Vec<String> = flush_buf
-                                            .local_modules
-                                            .iter()
-                                            .filter(|(_, files)| files.contains(&rel_for_filter))
-                                            .map(|(name, _)| name.clone())
-                                            .collect();
                                         flush_buf.cache_buf.push((
                                             file_result.rel_path.clone(),
                                             mtime,
                                             md.len(),
                                             file_result.requires.clone(),
-                                            new_modules,
+                                            file_new_modules,
                                             file_result.bundler_groups.clone(),
                                             file_result.bundler_require_all,
                                         ));
@@ -1586,10 +1584,21 @@ fn is_scannable(_path: &str, full_path: &Path) -> bool {
 
 // (FileContent enum removed — plain read() is faster for single sequential reads)
 
-fn scan_file(
+/// Scan a single file, populating `thread_modules` with any modules discovered
+/// in this file (associated with the file's rel_path via Arc<str>) and pushing
+/// the per-file module names into `new_modules_out` for use in cache updates.
+///
+/// Fix #13: the per-file module list is produced directly during scanning,
+/// eliminating the previous O(M_thread) filter over the growing thread-local
+/// map that ran on every cache miss. Each byte scanner writes into a small
+/// per-file `HashSet<String>`, then a single merge pass stitches names into
+/// `thread_modules` under the file's rel_path and drains them into
+/// `new_modules_out`.
+fn scan_file_and_collect_new_modules(
     path: &str,
     dir: &str,
     thread_modules: &mut HashMap<String, HashSet<Arc<str>>>,
+    new_modules_out: &mut Vec<String>,
 ) -> Option<FileResult> {
     // Plain read() is faster than mmap for single sequential reads (no VMA/TLB overhead)
     let bytes = std::fs::read(path).ok()?;
@@ -1643,13 +1652,20 @@ fn scan_file(
         scan_gem_bin_filtered(bytes, &mask, &mut requires);
         scan_bundler_require_filtered(bytes, &mask, &mut bundler_groups, &mut bundler_require_all);
     }
+
+    // Fix #13: collect this file's modules into a small per-file HashSet, then
+    // merge them into `thread_modules` in a single O(K) pass where K is the
+    // number of unique modules in *this* file (not the number of modules seen
+    // so far by this thread).
+    let mut file_modules: HashSet<String> = HashSet::new();
+
     // Fix #5: do NOT run the generic uppercase-token module scanner on YAML
     // files — YAML keys/values like `UserNotFound:` would otherwise be
     // extracted as module references. The explicit YAML regex extractors
     // below still pick up rubocop/plugins/inherit_gem/require: entries.
     if !is_yaml {
-        scan_modules_filtered_into(bytes, &mask, thread_modules, &rel_path_arc);
-        scan_middleware_refs(bytes, &mask, thread_modules, &rel_path_arc);
+        scan_modules_filtered_into(bytes, &mask, &mut file_modules);
+        scan_middleware_refs(bytes, &mask, &mut file_modules);
     }
 
     // YAML config patterns (keep regex — rarely hit, complex multiline patterns).
@@ -1692,12 +1708,39 @@ fn scan_file(
         }
     }
 
+    // Stitch the per-file module set into (a) the thread-local map under this
+    // file's rel_path and (b) the caller's cache-update vec. Both are single
+    // O(K) passes and the `name.to_string()` allocation happened once during
+    // scanning, not on every reference within the file.
+    new_modules_out.reserve(file_modules.len());
+    for name in file_modules.drain() {
+        thread_modules
+            .entry(name.clone())
+            .or_default()
+            .insert(Arc::clone(&rel_path_arc));
+        new_modules_out.push(name);
+    }
+
     Some(FileResult {
         rel_path,
         requires,
         bundler_groups,
         bundler_require_all,
     })
+}
+
+/// Thin wrapper used by unit tests that don't care about the per-file module
+/// list (the on-disk cache update path). Production code should call
+/// `scan_file_and_collect_new_modules` directly so the per-file names are
+/// available for the cache without a second lookup.
+#[cfg(test)]
+fn scan_file(
+    path: &str,
+    dir: &str,
+    thread_modules: &mut HashMap<String, HashSet<Arc<str>>>,
+) -> Option<FileResult> {
+    let mut discard = Vec::new();
+    scan_file_and_collect_new_modules(path, dir, thread_modules, &mut discard)
 }
 
 /// Classify a path into (is_ruby, is_yaml, is_slim, is_haml). Single pass.
@@ -1950,20 +1993,17 @@ mod tests {
     fn heredoc_modules_are_filtered() {
         let input = b"doc = <<~HELP\n  Use MyGem::Config to configure\nHELP\nMyRealModule.call\n";
         let _block_ranges = build_block_comment_ranges(input);
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
-            {
-                let __rp: Arc<str> = Arc::from("test.rb");
-                scan_modules_filtered_into(input, &__mask, &mut modules, &__rp)
-            };
+            scan_modules_filtered_into(input, &__mask, &mut modules);
         }
         assert!(
-            !modules.contains_key("MyGem"),
+            !modules.contains("MyGem"),
             "MyGem inside heredoc should be filtered"
         );
         assert!(
-            modules.contains_key("MyRealModule"),
+            modules.contains("MyRealModule"),
             "MyRealModule outside heredoc should be found"
         );
     }
@@ -2001,20 +2041,17 @@ mod tests {
     fn non_ruby_module_comment_is_filtered() {
         let input = b"# MyOldModule was removed\nMyNewModule:\n  key: value\n";
         let _block_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         {
             let __mask = build_skip_mask(input, false, LineCommentKind::Hash);
-            {
-                let __rp: Arc<str> = Arc::from("test.yml");
-                scan_modules_filtered_into(input, &__mask, &mut modules, &__rp)
-            };
+            scan_modules_filtered_into(input, &__mask, &mut modules);
         }
         assert!(
-            !modules.contains_key("MyOldModule"),
+            !modules.contains("MyOldModule"),
             "module in comment should be filtered"
         );
         assert!(
-            modules.contains_key("MyNewModule"),
+            modules.contains("MyNewModule"),
             "module outside comment should be found"
         );
     }
@@ -2450,6 +2487,304 @@ mod tests {
         let (results2, updates2) = scan_source_tree(dir.path(), &[], cache2);
         assert!(results2.requires.contains_key("cached_gem"));
         assert!(updates2.is_empty()); // all cache hits
+    }
+
+    // ── Fix #13 (module collection): parity between per-file collection during
+    //    cold scan and the modules reconstructed from the saved cache. ──
+
+    /// Materialise `ScanResults.modules` into a canonical `BTreeMap<name, sorted rel_paths>`
+    /// so equality checks are deterministic across HashMap ordering.
+    fn canonical_modules(
+        m: &HashMap<String, HashSet<String>>,
+    ) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out = std::collections::BTreeMap::new();
+        for (name, files) in m {
+            let mut v: Vec<String> = files.iter().cloned().collect();
+            v.sort();
+            out.insert(name.clone(), v);
+        }
+        out
+    }
+
+    #[test]
+    fn fix13_cold_scan_collects_distinct_modules_per_file() {
+        // Each file contributes a *distinct* set of modules. The per-file
+        // collection must associate each name with only its own file, never
+        // leaking a name into another file's entry.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.rb"),
+            "class Alpha\n  def go; end\nend\nAlpha::Inner.call\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b.rb"),
+            "class Beta\nend\nBeta::Inner.call\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("c.rb"),
+            "module Gamma\nend\nGamma::Deep::Ref.call\n",
+        )
+        .unwrap();
+
+        let cache = std::sync::Arc::new(crate::cache::FileCache::disabled());
+        let (results, _updates) = scan_source_tree(dir.path(), &[], cache);
+        let mods = canonical_modules(&results.modules);
+
+        // Each module maps to exactly one file — the file that declared it.
+        assert_eq!(
+            mods.get("Alpha").map(Vec::len),
+            Some(1),
+            "Alpha only in a.rb"
+        );
+        assert!(mods["Alpha"][0].ends_with("a.rb"));
+        assert_eq!(mods.get("Beta").map(Vec::len), Some(1), "Beta only in b.rb");
+        assert!(mods["Beta"][0].ends_with("b.rb"));
+        assert_eq!(
+            mods.get("Gamma").map(Vec::len),
+            Some(1),
+            "Gamma only in c.rb"
+        );
+        assert!(mods["Gamma"][0].ends_with("c.rb"));
+
+        // Namespaced tokens land under their full name, still only in their
+        // originating file.
+        assert!(mods
+            .get("Alpha::Inner")
+            .map(|v| v.iter().any(|p| p.ends_with("a.rb")))
+            .unwrap_or(false));
+        assert!(mods
+            .get("Beta::Inner")
+            .map(|v| v.iter().any(|p| p.ends_with("b.rb")))
+            .unwrap_or(false));
+        assert!(mods
+            .get("Gamma::Deep::Ref")
+            .map(|v| v.iter().any(|p| p.ends_with("c.rb")))
+            .unwrap_or(false));
+
+        // No file's rel_path should show up under a module it didn't declare.
+        for (name, files) in &mods {
+            let originating_file = match name.split("::").next().unwrap_or("") {
+                "Alpha" => "a.rb",
+                "Beta" => "b.rb",
+                "Gamma" => "c.rb",
+                _ => continue,
+            };
+            for f in files {
+                assert!(
+                    f.ends_with(originating_file),
+                    "module {name:?} unexpectedly associated with {f:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fix13_cold_scan_collects_repeated_modules_across_files() {
+        // The *same* module name appears in multiple files. The per-file
+        // collection must union rel_paths into a single entry (no dropped
+        // files, no duplicates).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("one.rb"),
+            "class MyApp < Rails::Application\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("two.rb"),
+            "MyApp.config.foo = 1\nRails::Application.something\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("three.rb"),
+            "module Shared\nend\nMyApp.other\n",
+        )
+        .unwrap();
+
+        let cache = std::sync::Arc::new(crate::cache::FileCache::disabled());
+        let (results, _updates) = scan_source_tree(dir.path(), &[], cache);
+        let mods = canonical_modules(&results.modules);
+
+        // MyApp appears in all three files — expect three distinct rel_paths.
+        let my_app_files = mods.get("MyApp").expect("MyApp should be collected");
+        assert_eq!(
+            my_app_files.len(),
+            3,
+            "MyApp should be associated with 3 files, got {my_app_files:?}"
+        );
+        assert!(my_app_files.iter().any(|p| p.ends_with("one.rb")));
+        assert!(my_app_files.iter().any(|p| p.ends_with("two.rb")));
+        assert!(my_app_files.iter().any(|p| p.ends_with("three.rb")));
+
+        // Rails::Application appears in exactly two files (one.rb, two.rb).
+        let rails_files = mods
+            .get("Rails::Application")
+            .expect("Rails::Application should be collected");
+        assert_eq!(rails_files.len(), 2);
+        assert!(rails_files.iter().any(|p| p.ends_with("one.rb")));
+        assert!(rails_files.iter().any(|p| p.ends_with("two.rb")));
+
+        // Shared appears in exactly one file.
+        let shared_files = mods.get("Shared").expect("Shared should be collected");
+        assert_eq!(shared_files.len(), 1);
+        assert!(shared_files[0].ends_with("three.rb"));
+    }
+
+    #[test]
+    fn fix13_cold_and_reloaded_cache_module_parity() {
+        // Full parity check: run a cold scan, persist cache, then run a
+        // warm-from-disk scan and assert the ScanResults.modules maps are
+        // identical name-by-name and file-by-file. This proves that the
+        // per-file `new_modules` list we push into CacheUpdate contains
+        // exactly the module names the cold scan associated with each file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.rb"),
+            "class MyApp < Rails::Application\nend\nMyApp.config.middleware.use \"Bullet::Rack\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("worker.rb"),
+            "module Jobs\n  class BackgroundJob; end\nend\nJobs::BackgroundJob.call\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("shared.rb"),
+            "MyApp.reload!\nJobs::BackgroundJob.perform\nRails::Application.new\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("misc.rb"),
+            "class Standalone\nend\nStandalone.instance\n",
+        )
+        .unwrap();
+
+        // Cold scan → collect updates → persist cache.
+        let cache = std::sync::Arc::new(crate::cache::FileCache::load(dir.path()));
+        let (cold_results, updates) = scan_source_tree(dir.path(), &[], cache);
+        assert!(
+            !updates.is_empty(),
+            "cold scan must produce cache updates for every file"
+        );
+
+        let mut cache_mut = crate::cache::FileCache::load(dir.path());
+        for (rp, mt, sz, reqs, mods, bg, ba) in updates {
+            cache_mut.put(rp, mt, sz, &reqs, mods, &bg, ba);
+        }
+        cache_mut.save();
+
+        // Warm scan — every file must hit the cache.
+        let cache2 = std::sync::Arc::new(crate::cache::FileCache::load(dir.path()));
+        let (warm_results, warm_updates) = scan_source_tree(dir.path(), &[], cache2);
+        assert!(
+            warm_updates.is_empty(),
+            "warm scan should produce no cache updates, got {warm_updates:?}"
+        );
+
+        // The modules map (name → set of rel_paths) must be byte-for-byte
+        // equivalent between cold and warm passes.
+        let cold_canon = canonical_modules(&cold_results.modules);
+        let warm_canon = canonical_modules(&warm_results.modules);
+        assert_eq!(
+            cold_canon, warm_canon,
+            "cold-scan and cache-reload modules must match: cold={cold_canon:?} warm={warm_canon:?}"
+        );
+
+        // Spot-check the specific fan-out we care about:
+        // MyApp appears in app.rb + shared.rb.
+        let my_app = warm_canon.get("MyApp").expect("MyApp missing after reload");
+        assert_eq!(my_app.len(), 2, "MyApp should be in 2 files");
+        assert!(my_app.iter().any(|p| p.ends_with("app.rb")));
+        assert!(my_app.iter().any(|p| p.ends_with("shared.rb")));
+
+        // Middleware string literal picked up via scan_middleware_refs.
+        let bullet = warm_canon
+            .get("Bullet::Rack")
+            .expect("Bullet::Rack missing after reload");
+        assert_eq!(bullet.len(), 1);
+        assert!(bullet[0].ends_with("app.rb"));
+
+        // Namespaced token shared across two files.
+        let job = warm_canon
+            .get("Jobs::BackgroundJob")
+            .expect("Jobs::BackgroundJob missing after reload");
+        assert_eq!(job.len(), 2);
+        assert!(job.iter().any(|p| p.ends_with("worker.rb")));
+        assert!(job.iter().any(|p| p.ends_with("shared.rb")));
+
+        // File-unique module still one-to-one.
+        let standalone = warm_canon
+            .get("Standalone")
+            .expect("Standalone missing after reload");
+        assert_eq!(standalone.len(), 1);
+        assert!(standalone[0].ends_with("misc.rb"));
+    }
+
+    #[test]
+    fn fix13_cache_update_carries_all_and_only_this_files_modules() {
+        // Directly inspect the CacheUpdate tuples returned by the cold scan
+        // to ensure each file's `new_modules` list contains exactly the
+        // modules found in that file (no leakage from other files, no
+        // omissions). This proves the direct per-file collection semantics.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("alpha.rb"),
+            "class Alpha; end\nAlpha::Nested.call\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("beta.rb"),
+            "class Beta; end\nAlpha.some_ref\n", // Alpha referenced again from beta.rb
+        )
+        .unwrap();
+
+        let cache = std::sync::Arc::new(crate::cache::FileCache::load(dir.path()));
+        let (_results, updates) = scan_source_tree(dir.path(), &[], cache);
+        assert!(
+            !updates.is_empty(),
+            "cold scan with enabled cache must produce cache updates"
+        );
+
+        // Build rel_path → sorted-unique module list.
+        let mut per_file: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (rp, _mt, _sz, _reqs, mods, _bg, _ba) in &updates {
+            let mut m = mods.clone();
+            m.sort();
+            m.dedup();
+            per_file.insert(rp.clone(), m);
+        }
+
+        let alpha_key = per_file
+            .keys()
+            .find(|k| k.ends_with("alpha.rb"))
+            .cloned()
+            .expect("alpha.rb cache update missing");
+        let beta_key = per_file
+            .keys()
+            .find(|k| k.ends_with("beta.rb"))
+            .cloned()
+            .expect("beta.rb cache update missing");
+
+        let alpha_mods = &per_file[&alpha_key];
+        let beta_mods = &per_file[&beta_key];
+
+        // alpha.rb should carry only Alpha and Alpha::Nested.
+        assert!(alpha_mods.iter().any(|m| m == "Alpha"));
+        assert!(alpha_mods.iter().any(|m| m == "Alpha::Nested"));
+        assert!(
+            !alpha_mods.iter().any(|m| m == "Beta"),
+            "alpha.rb must not carry Beta in its cache update: {alpha_mods:?}"
+        );
+
+        // beta.rb should carry Beta and Alpha (referenced), but NOT Alpha::Nested.
+        assert!(beta_mods.iter().any(|m| m == "Beta"));
+        assert!(beta_mods.iter().any(|m| m == "Alpha"));
+        assert!(
+            !beta_mods.iter().any(|m| m == "Alpha::Nested"),
+            "beta.rb must not carry Alpha::Nested in its cache update: {beta_mods:?}"
+        );
     }
 
     // ── Filtered scanner edge cases ──
@@ -2943,32 +3278,26 @@ mod tests {
     #[test]
     fn non_ruby_modules_filtered_comment_skipped() {
         let input = b"# MyModule\nRealModule\n";
-        let mut modules = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         {
             let __mask = build_skip_mask(input, false, LineCommentKind::Hash);
-            {
-                let __rp: Arc<str> = Arc::from("test.py");
-                scan_modules_filtered_into(input, &__mask, &mut modules, &__rp)
-            };
+            scan_modules_filtered_into(input, &__mask, &mut modules);
         }
-        assert!(modules.contains_key("RealModule"));
-        assert!(!modules.contains_key("MyModule"));
+        assert!(modules.contains("RealModule"));
+        assert!(!modules.contains("MyModule"));
     }
 
     #[test]
     fn ruby_modules_filtered_block_comment_skipped() {
         let input = b"=begin\nSkippedModule\n=end\nRealModule\n";
         let _ranges = build_block_comment_ranges(input);
-        let mut modules = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
-            {
-                let __rp: Arc<str> = Arc::from("test.rb");
-                scan_modules_filtered_into(input, &__mask, &mut modules, &__rp)
-            };
+            scan_modules_filtered_into(input, &__mask, &mut modules);
         }
-        assert!(modules.contains_key("RealModule"));
-        assert!(!modules.contains_key("SkippedModule"));
+        assert!(modules.contains("RealModule"));
+        assert!(!modules.contains("SkippedModule"));
     }
 
     #[test]
@@ -3063,16 +3392,13 @@ mod tests {
     #[test]
     fn middleware_use_string() {
         let input = b"config.middleware.use \"Bullet::Rack\"\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
-            {
-                let __rp: Arc<str> = Arc::from("test.rb");
-                scan_middleware_refs(input, &__mask, &mut modules, &__rp)
-            };
+            scan_middleware_refs(input, &__mask, &mut modules);
         }
         assert!(
-            modules.contains_key("Bullet::Rack"),
+            modules.contains("Bullet::Rack"),
             "should detect double-quoted middleware"
         );
     }
@@ -3080,16 +3406,13 @@ mod tests {
     #[test]
     fn middleware_insert_before_string() {
         let input = b"config.middleware.insert_before Rack::Runtime, \"BatchLoader::Middleware\"\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
-            {
-                let __rp: Arc<str> = Arc::from("test.rb");
-                scan_middleware_refs(input, &__mask, &mut modules, &__rp)
-            };
+            scan_middleware_refs(input, &__mask, &mut modules);
         }
         assert!(
-            modules.contains_key("BatchLoader::Middleware"),
+            modules.contains("BatchLoader::Middleware"),
             "should detect string arg in insert_before"
         );
     }
@@ -3097,16 +3420,13 @@ mod tests {
     #[test]
     fn middleware_symbol_ignored() {
         let input = b"config.middleware.use MyClass\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
-            {
-                let __rp: Arc<str> = Arc::from("test.rb");
-                scan_middleware_refs(input, &__mask, &mut modules, &__rp)
-            };
+            scan_middleware_refs(input, &__mask, &mut modules);
         }
         assert!(
-            !modules.contains_key("MyClass"),
+            !modules.contains("MyClass"),
             "bare constants should not be captured by middleware scanner"
         );
     }
@@ -3114,16 +3434,13 @@ mod tests {
     #[test]
     fn middleware_commented() {
         let input = b"# config.middleware.use \"Bullet::Rack\"\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
-            {
-                let __rp: Arc<str> = Arc::from("test.rb");
-                scan_middleware_refs(input, &__mask, &mut modules, &__rp)
-            };
+            scan_middleware_refs(input, &__mask, &mut modules);
         }
         assert!(
-            !modules.contains_key("Bullet::Rack"),
+            !modules.contains("Bullet::Rack"),
             "commented middleware should be ignored"
         );
     }
@@ -3131,21 +3448,19 @@ mod tests {
     #[test]
     fn middleware_stack_shovel_string() {
         let input = b"config.middleware_stack << \"Bullet::Rack\"\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
-        let __rp: Arc<str> = Arc::from("test.rb");
-        scan_middleware_refs(input, &__mask, &mut modules, &__rp);
-        assert!(modules.contains_key("Bullet::Rack"));
+        scan_middleware_refs(input, &__mask, &mut modules);
+        assert!(modules.contains("Bullet::Rack"));
     }
 
     #[test]
     fn rack_builder_use_string() {
         let input = b"Rack::Builder.new { use \"BatchLoader::Middleware\" }\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
         let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
-        let __rp: Arc<str> = Arc::from("test.rb");
-        scan_middleware_refs(input, &__mask, &mut modules, &__rp);
-        assert!(modules.contains_key("BatchLoader::Middleware"));
+        scan_middleware_refs(input, &__mask, &mut modules);
+        assert!(modules.contains("BatchLoader::Middleware"));
     }
 
     // ── New tests for fixes #1–#6 ──
