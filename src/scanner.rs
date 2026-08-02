@@ -1367,10 +1367,13 @@ pub fn scan_source_tree(
                                     .or_default()
                                     .insert(Arc::clone(&rel));
                             }
-                            // Build FileResult by cloning small Vec<String>s; reinsert
-                            // owned entry back into cache so durability is preserved.
+                            // Build FileResult by moving the interned Arc<str> path (cheap
+                            // refcount bump), then reinsert owned entry back into cache so
+                            // durability is preserved. Only the cache reinsert allocates
+                            // a String for rel_path; the aggregation step reuses `rel` via
+                            // Arc::clone.
                             let file_result = FileResult {
-                                rel_path: rel.to_string(),
+                                rel_path: Arc::clone(&rel),
                                 requires: entry.requires.clone(),
                                 bundler_groups: entry.bundler_groups.clone(),
                                 bundler_require_all: entry.bundler_require_all,
@@ -1389,8 +1392,10 @@ pub fn scan_source_tree(
                                         let mtime = md
                                             .modified()
                                             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                                        // rel_path is already an Arc<str>; reuse it for the
+                                        // module filter without a fresh String allocation.
                                         let rel_for_filter: Arc<str> =
-                                            Arc::from(file_result.rel_path.as_str());
+                                            Arc::clone(&file_result.rel_path);
                                         let new_modules: Vec<String> = flush_buf
                                             .local_modules
                                             .iter()
@@ -1398,7 +1403,7 @@ pub fn scan_source_tree(
                                             .map(|(name, _)| name.clone())
                                             .collect();
                                         flush_buf.cache_buf.push((
-                                            file_result.rel_path.clone(),
+                                            file_result.rel_path.to_string(),
                                             mtime,
                                             md.len(),
                                             file_result.requires.clone(),
@@ -1442,34 +1447,36 @@ pub fn scan_source_tree(
         .map(|m| m.into_inner().unwrap_or_default())
         .unwrap_or_default();
 
-    let mut requires: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut modules: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut requires: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+    let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
     let mut bundler_groups: HashSet<String> = HashSet::new();
     let mut bundler_require_all = false;
 
+    // Fix #13: consume each FileResult so we can move the owned require Strings
+    // into the map keys, and share `rel_path` via Arc::clone instead of
+    // allocating a fresh String per (file × require) pair.
     for r in all_results {
-        for req in &r.requires {
+        let rel_path = r.rel_path;
+        for req in r.requires {
             requires
-                .entry(req.clone())
+                .entry(req)
                 .or_default()
-                .insert(r.rel_path.clone());
+                .insert(Arc::clone(&rel_path));
         }
-        for g in &r.bundler_groups {
-            bundler_groups.insert(g.clone());
+        for g in r.bundler_groups {
+            bundler_groups.insert(g);
         }
         if r.bundler_require_all {
             bundler_require_all = true;
         }
     }
 
-    // Merge per-thread module maps (each module name allocated once per thread, not per file).
-    // Convert interned Arc<str> rel_paths back to String for the public API.
+    // Merge per-thread module maps. Files were interned as Arc<str> during the
+    // walk, so we can extend directly without materializing a `String` per
+    // (module × file) pair.
     for thread_map in all_thread_modules {
         for (module_name, files) in thread_map {
-            modules
-                .entry(module_name)
-                .or_default()
-                .extend(files.into_iter().map(|p| p.to_string()));
+            modules.entry(module_name).or_default().extend(files);
         }
     }
 
@@ -1603,9 +1610,12 @@ fn scan_file(
         .unwrap_or(Path::new(path))
         .display()
         .to_string();
-    // Fix #10: intern rel_path as Arc<str> so each per-module insertion is a
-    // cheap Arc::clone instead of a fresh String allocation.
-    let rel_path_arc: Arc<str> = Arc::from(rel_path.as_str());
+    // Fix #10 + #13: intern rel_path as Arc<str> so each per-module insertion
+    // AND the aggregation-time per-require insertion is a cheap Arc::clone
+    // instead of a fresh String allocation. The FileResult itself carries the
+    // Arc<str> so the caller can share it with the requires/modules indexes
+    // without another heap allocation.
+    let rel_path_arc: Arc<str> = Arc::from(rel_path);
 
     let full_path = Path::new(path);
     let (is_ruby, is_yaml, is_slim, is_haml) = classify_file(full_path);
@@ -1693,7 +1703,7 @@ fn scan_file(
     }
 
     Some(FileResult {
-        rel_path,
+        rel_path: rel_path_arc,
         requires,
         bundler_groups,
         bundler_require_all,
@@ -2389,6 +2399,99 @@ mod tests {
         let (results, _updates) = scan_source_tree(dir.path(), &[], cache);
         assert!(results.requires.contains_key("foo"));
         assert!(results.modules.contains_key("Foo"));
+    }
+
+    // ── Fix #13: output-parity for interned rel_paths ──
+
+    /// Aggregation must attribute every require/module hit in a file to that
+    /// file's rel_path, byte-for-byte identical to the pre-Arc<str> String
+    /// output. Multiple requires on the same file must all point at the same
+    /// path value (interned as Arc<str>, but observably equal).
+    #[test]
+    fn scan_source_tree_rel_path_output_parity_multi_require() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.rb"),
+            "require 'foo'\nrequire 'bar'\nrequire 'baz'\nFoo.new\nBar::Baz\n",
+        )
+        .unwrap();
+        let cache = std::sync::Arc::new(crate::cache::FileCache::disabled());
+        let (results, _) = scan_source_tree(dir.path(), &[], cache);
+
+        for req in ["foo", "bar", "baz"] {
+            let files = results
+                .requires
+                .get(req)
+                .unwrap_or_else(|| panic!("missing require {req}"));
+            assert_eq!(files.len(), 1);
+            let f = files.iter().next().unwrap();
+            assert_eq!(f.as_ref(), "app.rb");
+        }
+        for module in ["Foo", "Bar::Baz"] {
+            let files = results
+                .modules
+                .get(module)
+                .unwrap_or_else(|| panic!("missing module {module}"));
+            assert_eq!(files.len(), 1);
+            let f = files.iter().next().unwrap();
+            assert_eq!(f.as_ref(), "app.rb");
+        }
+    }
+
+    /// When multiple files require the same gem, aggregation must produce a
+    /// set containing every distinct rel_path. Verifies the aggregation loop
+    /// still de-duplicates by content even though values are Arc<str>.
+    #[test]
+    fn scan_source_tree_multi_file_same_require_output_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rb"), "require 'shared'\n").unwrap();
+        std::fs::write(dir.path().join("b.rb"), "require 'shared'\n").unwrap();
+        let cache = std::sync::Arc::new(crate::cache::FileCache::disabled());
+        let (results, _) = scan_source_tree(dir.path(), &[], cache);
+
+        let files = results.requires.get("shared").expect("missing 'shared'");
+        let mut names: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        names.sort();
+        assert_eq!(names, vec!["a.rb".to_string(), "b.rb".to_string()]);
+    }
+
+    /// The cache-hit path also has to attribute rel_paths correctly, since
+    /// #13 replaces `rel.to_string()` in the FileResult with `Arc::clone(&rel)`.
+    #[test]
+    fn scan_source_tree_cache_hit_rel_path_output_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.rb"),
+            "require 'cached_a'\nrequire 'cached_b'\nCachedMod::Inner\n",
+        )
+        .unwrap();
+
+        // Warm the cache.
+        let cache = std::sync::Arc::new(crate::cache::FileCache::load(dir.path()));
+        let (_, updates) = scan_source_tree(dir.path(), &[], cache.clone());
+        let mut cache_mut = crate::cache::FileCache::load(dir.path());
+        for (rp, mt, sz, reqs, mods, bg, ba) in updates {
+            cache_mut.put(rp, mt, sz, &reqs, mods, &bg, ba);
+        }
+        cache_mut.save();
+
+        // Second scan — must hit cache and still produce identical rel_paths.
+        let cache2 = std::sync::Arc::new(crate::cache::FileCache::load(dir.path()));
+        let (results2, updates2) = scan_source_tree(dir.path(), &[], cache2);
+        assert!(updates2.is_empty(), "expected only cache hits");
+        for req in ["cached_a", "cached_b"] {
+            let files = results2
+                .requires
+                .get(req)
+                .unwrap_or_else(|| panic!("missing require {req}"));
+            assert_eq!(files.len(), 1);
+            assert_eq!(files.iter().next().unwrap().as_ref(), "app.rb");
+        }
+        let mod_files = results2
+            .modules
+            .get("CachedMod::Inner")
+            .expect("missing module CachedMod::Inner");
+        assert_eq!(mod_files.iter().next().unwrap().as_ref(), "app.rb");
     }
 
     #[test]

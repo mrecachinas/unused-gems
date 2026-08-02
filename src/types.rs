@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct GemEntry {
@@ -20,7 +21,11 @@ pub enum GemSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct FileResult {
-    pub rel_path: String,
+    /// Interned repository-relative path. Shared as an `Arc<str>` so the
+    /// aggregation step in `scan_source_tree` can populate the per-require and
+    /// per-module inverted indexes with cheap refcount bumps instead of a
+    /// fresh `String` allocation per (file × require) pair.
+    pub rel_path: Arc<str>,
     pub requires: Vec<String>,
     pub bundler_groups: Vec<String>,
     pub bundler_require_all: bool,
@@ -28,8 +33,13 @@ pub struct FileResult {
 
 #[derive(Debug, Default)]
 pub struct ScanResults {
-    pub requires: HashMap<String, HashSet<String>>,
-    pub modules: HashMap<String, HashSet<String>>,
+    /// require_path → set of files. Files are interned as `Arc<str>` so each
+    /// file's rel path is heap-allocated at most once regardless of how many
+    /// `require`/module hits point at it.
+    pub requires: HashMap<String, HashSet<Arc<str>>>,
+    /// module_name → set of files. Files are interned as `Arc<str>` (shared
+    /// with `requires` and the per-thread module map produced by the walker).
+    pub modules: HashMap<String, HashSet<Arc<str>>>,
     pub bundler_groups: HashSet<String>,
     pub bundler_require_all: bool,
     /// Script file contents collected during the walk: (rel_path, content_bytes)

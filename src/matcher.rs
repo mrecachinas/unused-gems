@@ -1,16 +1,21 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::types::{Evidence, GemEntry, GemResult, GemStatus, ScanResults};
 
 /// Entry stored per top-level module segment: (lowercased_full_name, original_name, files).
-type ModuleEntry<'a> = (String, String, &'a HashSet<String>);
+type ModuleEntry<'a> = (String, String, &'a HashSet<Arc<str>>);
+
+/// (require_name, set of files that ran that require). Named alias to keep the
+/// `prefix_map` type inside clippy's `type_complexity` budget.
+type PrefixEntry<'a> = (&'a str, &'a HashSet<Arc<str>>);
 
 /// Shared indexes built once from scan results and reused across all gem matching.
 struct MatchIndexes<'a> {
-    requires: &'a HashMap<String, HashSet<String>>,
-    prefix_map: HashMap<&'a str, Vec<(&'a str, &'a HashSet<String>)>>,
+    requires: &'a HashMap<String, HashSet<Arc<str>>>,
+    prefix_map: HashMap<&'a str, Vec<PrefixEntry<'a>>>,
     /// Modules keyed by the lowercased top "::" segment of the module name.
     modules_by_top: HashMap<String, Vec<ModuleEntry<'a>>>,
     bundler_groups: &'a HashSet<String>,
@@ -21,7 +26,7 @@ impl<'a> MatchIndexes<'a> {
     fn build(scan_results: &'a ScanResults) -> Self {
         let requires = &scan_results.requires;
 
-        let mut prefix_map: HashMap<&str, Vec<(&str, &HashSet<String>)>> = HashMap::new();
+        let mut prefix_map: HashMap<&str, Vec<PrefixEntry<'_>>> = HashMap::new();
         for (req_name, files) in requires {
             let top_segment = req_name.split('/').next().unwrap_or(req_name);
             prefix_map
@@ -85,10 +90,10 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
             for f in files {
                 evidence.push(Evidence::Require {
                     path: req_path.clone(),
-                    file: f.clone(),
+                    file: f.to_string(),
                 });
             }
-            found_files.extend(files.iter().cloned());
+            found_files.extend(files.iter().map(|f| f.to_string()));
         }
 
         // Check sub-requires via prefix map
@@ -100,10 +105,10 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
                     for f in *files {
                         evidence.push(Evidence::Require {
                             path: req_name.to_string(),
-                            file: f.clone(),
+                            file: f.to_string(),
                         });
                     }
-                    found_files.extend(files.iter().cloned());
+                    found_files.extend(files.iter().map(|f| f.to_string()));
                 }
             }
         }
@@ -149,10 +154,10 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
                 for f in *files {
                     evidence.push(Evidence::Module {
                         name: original_name.clone(),
-                        file: f.clone(),
+                        file: f.to_string(),
                     });
                 }
-                found_files.extend(files.iter().cloned());
+                found_files.extend(files.iter().map(|f| f.to_string()));
             }
         }
     }
@@ -244,19 +249,19 @@ mod tests {
     }
 
     fn scan(requires: &[(&str, &str)], modules: &[(&str, &str)]) -> ScanResults {
-        let mut req_map: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut req_map: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
         for (name, file) in requires {
             req_map
                 .entry(name.to_string())
                 .or_default()
-                .insert(file.to_string());
+                .insert(Arc::from(*file));
         }
-        let mut mod_map: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut mod_map: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
         for (name, file) in modules {
             mod_map
                 .entry(name.to_string())
                 .or_default()
-                .insert(file.to_string());
+                .insert(Arc::from(*file));
         }
         ScanResults {
             requires: req_map,
@@ -466,5 +471,66 @@ mod tests {
             .any(|e| matches!(e, Evidence::Module { .. }));
         assert!(has_require);
         assert!(has_module);
+    }
+
+    /// Fix #13 output parity: Evidence file fields must be plain Strings that
+    /// equal the interned `Arc<str>` values from ScanResults. Verifies the
+    /// matcher still materialises identical String output after the aggregation
+    /// switch to `HashSet<Arc<str>>`.
+    #[test]
+    fn evidence_file_field_matches_scan_result_path() {
+        let gems = vec![gem("failbot", &["failbot"], &["Failbot"])];
+        let scan = scan(
+            &[("failbot", "app/services/failbot.rb")],
+            &[("Failbot", "app/models/user.rb")],
+        );
+        let results = match_gem_usage(&gems, &scan);
+        let req_files: Vec<&str> = results["failbot"]
+            .evidence
+            .iter()
+            .filter_map(|e| match e {
+                Evidence::Require { file, .. } => Some(file.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(req_files, vec!["app/services/failbot.rb"]);
+        let mod_files: Vec<&str> = results["failbot"]
+            .evidence
+            .iter()
+            .filter_map(|e| match e {
+                Evidence::Module { file, .. } => Some(file.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mod_files, vec!["app/models/user.rb"]);
+
+        // GemResult.files must be a fully-populated Vec<String>, identical to
+        // pre-change output (sorted, deduped, plain owned Strings).
+        assert_eq!(
+            results["failbot"].files,
+            vec![
+                "app/models/user.rb".to_string(),
+                "app/services/failbot.rb".to_string(),
+            ]
+        );
+    }
+
+    /// Fix #13 output parity: when a single file appears in multiple require
+    /// keys, GemResult.files must still deduplicate it to one entry.
+    #[test]
+    fn gem_result_files_dedupe_across_arc_str_sources() {
+        let gems = vec![gem("failbot", &["failbot", "failbot/plugin"], &[])];
+        let scan = scan(
+            &[
+                ("failbot", "app/services/failbot.rb"),
+                ("failbot/plugin", "app/services/failbot.rb"),
+            ],
+            &[],
+        );
+        let results = match_gem_usage(&gems, &scan);
+        assert_eq!(
+            results["failbot"].files,
+            vec!["app/services/failbot.rb".to_string()]
+        );
     }
 }
