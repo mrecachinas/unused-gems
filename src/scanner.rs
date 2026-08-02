@@ -406,8 +406,26 @@ fn is_commented(bytes: &[u8], pos: usize, block_ranges: &[(usize, usize)]) -> bo
 /// String literal interiors are masked regardless of `line_kind` so that fix
 /// #3 (`raise "Please require 'oauth2'"` not detected as a require) holds for
 /// both Ruby and the templating dialects.
+#[cfg(test)]
 fn build_skip_mask(bytes: &[u8], is_ruby: bool, line_kind: LineCommentKind) -> Vec<bool> {
-    let mut mask = vec![false; bytes.len()];
+    let mut mask = Vec::new();
+    build_skip_mask_into(bytes, is_ruby, line_kind, &mut mask);
+    mask
+}
+
+/// Same as `build_skip_mask` but writes into a caller-provided `Vec<bool>`.
+///
+/// The buffer is cleared and resized to `bytes.len()`, keeping its existing
+/// capacity when the caller reuses it across many files. Behavior is byte-for-
+/// byte identical to `build_skip_mask` — only the storage source differs.
+fn build_skip_mask_into(
+    bytes: &[u8],
+    is_ruby: bool,
+    line_kind: LineCommentKind,
+    mask: &mut Vec<bool>,
+) {
+    mask.clear();
+    mask.resize(bytes.len(), false);
 
     // Pass 1: heredoc + =begin/=end ranges (Ruby only).
     if is_ruby {
@@ -496,10 +514,8 @@ fn build_skip_mask(bytes: &[u8], is_ruby: bool, line_kind: LineCommentKind) -> V
     }
 
     if is_ruby {
-        mask_percent_q_strings(bytes, &mut mask);
+        mask_percent_q_strings(bytes, mask);
     }
-
-    mask
 }
 
 /// O(1) replacement for `is_commented` using a precomputed mask.
@@ -1287,6 +1303,11 @@ pub fn scan_source_tree(
             // rel_paths are interned as Arc<str> so each file allocates the path
             // once and per-module insertions are cheap refcount bumps (fix #10).
             local_modules: HashMap<String, HashSet<Arc<str>>>,
+            // Fix #13: per-thread scratch buffers for scan_file. Both are
+            // cleared and refilled for every file, keeping their heap
+            // allocations across iterations instead of freshly allocating.
+            content_buf: Vec<u8>,
+            mask_buf: Vec<bool>,
         }
         impl FlushBuf {
             fn flush_results(&mut self) {
@@ -1319,6 +1340,8 @@ pub fn scan_source_tree(
             modules_shared: Arc::clone(&modules_shared),
             cache_puts: Arc::clone(&cache_puts),
             local_modules: HashMap::new(),
+            content_buf: Vec::new(),
+            mask_buf: Vec::new(),
         };
         Box::new(move |result| {
             if let Ok(entry) = result {
@@ -1380,9 +1403,13 @@ pub fn scan_source_tree(
                         } else {
                             // Cache miss: scan file
 
-                            if let Some(file_result) =
-                                scan_file(&path_str, &dir_ref, &mut flush_buf.local_modules)
-                            {
+                            if let Some(file_result) = scan_file_with_buffers(
+                                &path_str,
+                                &dir_ref,
+                                &mut flush_buf.local_modules,
+                                &mut flush_buf.content_buf,
+                                &mut flush_buf.mask_buf,
+                            ) {
                                 // Collect new modules added by this file for cache
                                 if use_cache {
                                     if let Some(ref md) = metadata {
@@ -1586,17 +1613,51 @@ fn is_scannable(_path: &str, full_path: &Path) -> bool {
 
 // (FileContent enum removed — plain read() is faster for single sequential reads)
 
+/// Test-only convenience wrapper that allocates fresh scratch buffers per call.
+///
+/// Production callers (the parallel walker in `scan_source_tree`) use
+/// `scan_file_with_buffers` and pass in per-thread `Vec<u8>` / `Vec<bool>`
+/// buffers that are reused across every file, avoiding one heap allocation
+/// each for the file contents and the skip mask.
+#[cfg(test)]
 fn scan_file(
     path: &str,
     dir: &str,
     thread_modules: &mut HashMap<String, HashSet<Arc<str>>>,
 ) -> Option<FileResult> {
-    // Plain read() is faster than mmap for single sequential reads (no VMA/TLB overhead)
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.is_empty() {
+    let mut content_buf = Vec::new();
+    let mut mask_buf = Vec::new();
+    scan_file_with_buffers(path, dir, thread_modules, &mut content_buf, &mut mask_buf)
+}
+
+/// Scan a single file, reusing the caller's `content_buf` (file bytes) and
+/// `mask_buf` (skip mask) instead of allocating a fresh `Vec` for each.
+///
+/// Both buffers are cleared on entry and remain owned by the caller — their
+/// capacity is preserved so subsequent calls on the same buffers reuse the
+/// backing allocation. Scanner behavior is byte-for-byte identical to the
+/// original `scan_file`; only the storage source for the transient buffers
+/// changes. Returns `None` when the file cannot be read or is empty.
+fn scan_file_with_buffers(
+    path: &str,
+    dir: &str,
+    thread_modules: &mut HashMap<String, HashSet<Arc<str>>>,
+    content_buf: &mut Vec<u8>,
+    mask_buf: &mut Vec<bool>,
+) -> Option<FileResult> {
+    use std::io::Read;
+
+    // Reuse `content_buf` across files: clear + read_to_end preserves capacity.
+    content_buf.clear();
+    let mut file = std::fs::File::open(path).ok()?;
+    file.read_to_end(content_buf).ok()?;
+    if content_buf.is_empty() {
+        // Keep mask_buf's capacity for later reuse but leave it in a
+        // consistent (empty) state.
+        mask_buf.clear();
         return None;
     }
-    let bytes = bytes.as_slice();
+    let bytes: &[u8] = content_buf.as_slice();
 
     let rel_path = Path::new(path)
         .strip_prefix(dir)
@@ -1627,29 +1688,32 @@ fn scan_file(
 
     // YAML does not use module scanning, so files without Ruby scan tokens can
     // skip the full-size comment/string mask and all four Ruby token scanners.
-    let mask = if !is_yaml || has_ruby_scan_tokens {
-        build_skip_mask(bytes, is_ruby, line_kind)
+    // In the YAML fast path we still `clear()` the mask buffer so it starts
+    // fresh next call; capacity is preserved.
+    if !is_yaml || has_ruby_scan_tokens {
+        build_skip_mask_into(bytes, is_ruby, line_kind, mask_buf);
     } else {
-        Vec::new()
-    };
+        mask_buf.clear();
+    }
+    let mask: &[bool] = mask_buf.as_slice();
 
     let mut requires = Vec::new();
     let mut bundler_groups = Vec::new();
     let mut bundler_require_all = false;
 
     if has_ruby_scan_tokens {
-        scan_requires_filtered(bytes, &mask, &mut requires);
-        scan_autoloads_filtered(bytes, &mask, &mut requires);
-        scan_gem_bin_filtered(bytes, &mask, &mut requires);
-        scan_bundler_require_filtered(bytes, &mask, &mut bundler_groups, &mut bundler_require_all);
+        scan_requires_filtered(bytes, mask, &mut requires);
+        scan_autoloads_filtered(bytes, mask, &mut requires);
+        scan_gem_bin_filtered(bytes, mask, &mut requires);
+        scan_bundler_require_filtered(bytes, mask, &mut bundler_groups, &mut bundler_require_all);
     }
     // Fix #5: do NOT run the generic uppercase-token module scanner on YAML
     // files — YAML keys/values like `UserNotFound:` would otherwise be
     // extracted as module references. The explicit YAML regex extractors
     // below still pick up rubocop/plugins/inherit_gem/require: entries.
     if !is_yaml {
-        scan_modules_filtered_into(bytes, &mask, thread_modules, &rel_path_arc);
-        scan_middleware_refs(bytes, &mask, thread_modules, &rel_path_arc);
+        scan_modules_filtered_into(bytes, mask, thread_modules, &rel_path_arc);
+        scan_middleware_refs(bytes, mask, thread_modules, &rel_path_arc);
     }
 
     // YAML config patterns (keep regex — rarely hit, complex multiline patterns).
@@ -2450,6 +2514,99 @@ mod tests {
         let (results2, updates2) = scan_source_tree(dir.path(), &[], cache2);
         assert!(results2.requires.contains_key("cached_gem"));
         assert!(updates2.is_empty()); // all cache hits
+    }
+
+    /// Fix #13: buffers in the walker's `FlushBuf` (content and skip mask) are
+    /// reused across files. Verify that mixing large and small files in a
+    /// single tree does not produce any bleed-through between scans — a shared
+    /// buffer that isn't fully reset would show up here as a require from an
+    /// earlier file appearing in a later file's results (or vice versa).
+    #[test]
+    fn scan_source_tree_mixed_large_and_small_files_are_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+
+        // A "large" file that seeds sizeable per-thread content/mask buffers,
+        // exercising heredocs, comment blocks, and string interiors.
+        let mut large = String::new();
+        large.push_str("# leading comment\n");
+        for i in 0..400 {
+            large.push_str(&format!("require 'big_gem_{i}'\n"));
+            large.push_str(&format!("raise \"do not require 'ghost_gem_{i}' here\"\n"));
+        }
+        large.push_str("=begin\nrequire 'inside_block_gem'\n=end\n");
+        large.push_str("template = <<~RUBY\n  require 'inside_heredoc_gem'\nRUBY\n");
+        large.push_str("module BigModule\nend\n");
+        std::fs::write(app.join("aaa_large.rb"), &large).unwrap();
+
+        // A YAML file exercises the fast path (no skip-mask rebuild when the
+        // file has no Ruby scan tokens).
+        std::fs::write(
+            app.join("bbb_config.yml"),
+            "require:\n  - rubocop-rails\n  - rubocop-rspec\n",
+        )
+        .unwrap();
+
+        // A batch of tiny Ruby files after the large one — these should not
+        // inherit any bytes or mask entries from the large file.
+        for i in 0..50 {
+            std::fs::write(
+                app.join(format!("small_{i:03}.rb")),
+                format!("require 'small_gem_{i}'\nmodule SmallMod{i}\nend\n"),
+            )
+            .unwrap();
+        }
+
+        // An empty file exercises the early-return path (must leave buffers
+        // in a consistent state for the next file).
+        std::fs::write(app.join("empty.rb"), "").unwrap();
+
+        // Another tiny file after the empty one to make sure the early return
+        // did not corrupt the reused buffers.
+        std::fs::write(
+            app.join("zzz_after_empty.rb"),
+            "require 'after_empty_gem'\nmodule AfterEmpty\nend\n",
+        )
+        .unwrap();
+
+        let cache = std::sync::Arc::new(crate::cache::FileCache::disabled());
+        let (results, _updates) = scan_source_tree(dir.path(), &default_skip_dirs(), cache);
+
+        // Real requires from the large file are present.
+        assert!(results.requires.contains_key("big_gem_0"));
+        assert!(results.requires.contains_key("big_gem_399"));
+        // String interior, block comment, and heredoc bodies must not leak.
+        assert!(!results.requires.contains_key("ghost_gem_0"));
+        assert!(!results.requires.contains_key("ghost_gem_399"));
+        assert!(!results.requires.contains_key("inside_block_gem"));
+        assert!(!results.requires.contains_key("inside_heredoc_gem"));
+
+        // YAML fast path still picks up the rubocop plugins.
+        assert!(results.requires.contains_key("rubocop-rails"));
+        assert!(results.requires.contains_key("rubocop-rspec"));
+
+        // All small files scanned correctly with no cross-contamination.
+        for i in 0..50 {
+            let req = format!("small_gem_{i}");
+            assert!(
+                results.requires.contains_key(&req),
+                "missing require {req} — buffer reuse likely dropped a file"
+            );
+            let module_name = format!("SmallMod{i}");
+            assert!(
+                results.modules.contains_key(&module_name),
+                "missing module {module_name} — buffer reuse likely dropped a module"
+            );
+        }
+
+        // File after the empty-file path still parses cleanly.
+        assert!(results.requires.contains_key("after_empty_gem"));
+        assert!(results.modules.contains_key("AfterEmpty"));
+
+        // The big module from the large file is present alongside the small
+        // modules — confirms buffer reuse across radically different sizes.
+        assert!(results.modules.contains_key("BigModule"));
     }
 
     // ── Filtered scanner edge cases ──
