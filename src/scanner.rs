@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use memchr::memmem;
 use once_cell::sync::Lazy;
 use regex::bytes::Regex as BytesRegex;
@@ -26,13 +27,45 @@ static NEWLINE_BEGIN_FINDER: Lazy<memmem::Finder<'static>> =
     Lazy::new(|| memmem::Finder::new(b"\n=begin"));
 static BEGIN_FINDER: Lazy<memmem::Finder<'static>> = Lazy::new(|| memmem::Finder::new(b"=begin"));
 static HEREDOC_FINDER: Lazy<memmem::Finder<'static>> = Lazy::new(|| memmem::Finder::new(b"<<"));
+#[cfg(test)]
 static REQUIRE_FINDER: Lazy<memmem::Finder<'static>> =
     Lazy::new(|| memmem::Finder::new(b"require"));
+#[cfg(test)]
 static AUTOLOAD_FINDER: Lazy<memmem::Finder<'static>> =
     Lazy::new(|| memmem::Finder::new(b"autoload"));
+#[cfg(test)]
 static GEM_DOT_FINDER: Lazy<memmem::Finder<'static>> = Lazy::new(|| memmem::Finder::new(b"Gem."));
+#[cfg(test)]
 static BUNDLER_REQUIRE_FINDER: Lazy<memmem::Finder<'static>> =
     Lazy::new(|| memmem::Finder::new(b"Bundler.require"));
+
+// ── Fused token search (issue #13, item 1) ──────────────────────────────────
+// Single Aho-Corasick automaton that finds all four Ruby token seeds
+// (`require`, `autoload`, `Gem.`, `Bundler.require`) in one pass over the
+// file. Individual per-position parsers still enforce word boundaries and
+// argument shapes, so semantics are identical to running four separate
+// `memmem` passes. Overlapping matches are required because
+// `Bundler.require` contains `require`; the current code intentionally lets
+// both matches run (the inner `require` is silently discarded by
+// `parse_require_at` when there is no quoted argument).
+const FUSED_PATTERN_REQUIRE: usize = 0;
+const FUSED_PATTERN_AUTOLOAD: usize = 1;
+const FUSED_PATTERN_GEM_DOT: usize = 2;
+const FUSED_PATTERN_BUNDLER_REQUIRE: usize = 3;
+
+static FUSED_TOKEN_AC: Lazy<AhoCorasick> = Lazy::new(|| {
+    // MatchKind::Standard is required for `find_overlapping_iter` and matches
+    // the semantics of the previous independent `memmem::Finder` passes.
+    AhoCorasickBuilder::new()
+        .match_kind(MatchKind::Standard)
+        .build([
+            &b"require"[..],
+            &b"autoload"[..],
+            &b"Gem."[..],
+            &b"Bundler.require"[..],
+        ])
+        .expect("fused token AC construction")
+});
 
 /// What style of single-line comment marker the file uses.
 /// Drives `build_skip_mask` so that Slim/Haml comment lines are skipped
@@ -804,121 +837,140 @@ fn scan_bundler_require(
 /// using a precomputed `mask`. For non-Ruby files the caller still passes a
 /// mask built with appropriate `LineCommentKind` so YAML `#` comments etc.
 /// continue to be filtered.
+///
+/// Retained under `#[cfg(test)]` after issue #13 item 1 fused the four
+/// independent seed searches into `scan_ruby_tokens_fused`. Kept so that the
+/// pre-fusion unit tests still exercise each per-token parser in isolation.
+#[cfg(test)]
 fn scan_requires_filtered(bytes: &[u8], mask: &[bool], results: &mut Vec<String>) {
     let mut pos = 0;
     while let Some(idx) = REQUIRE_FINDER.find(&bytes[pos..]) {
         let abs = pos + idx;
-        if is_skipped(mask, abs) {
-            pos = abs + 1;
-            continue;
-        }
-        if abs > 0 && is_word_char(bytes[abs - 1]) {
-            pos = abs + 1;
-            continue;
-        }
-        let mut i = abs + 7;
-        if i + 11 <= bytes.len() && &bytes[i..i + 11] == b"_dependency" {
-            i += 11;
-        }
-        if i < bytes.len() && is_word_char(bytes[i]) {
-            pos = abs + 1;
-            continue;
-        }
-        i = skip_whitespace(bytes, i);
-        if i < bytes.len() && bytes[i] == b'(' {
-            i += 1;
-        }
-        i = skip_whitespace(bytes, i);
-        if let Some((s, _end)) = extract_quoted(bytes, i) {
-            if let Ok(name) = std::str::from_utf8(s) {
-                results.push(name.to_string());
-            }
-        }
+        parse_require_at(bytes, mask, abs, results);
         pos = abs + 1;
     }
 }
 
+#[cfg(test)]
 fn scan_autoloads_filtered(bytes: &[u8], mask: &[bool], results: &mut Vec<String>) {
     let mut pos = 0;
     while let Some(idx) = AUTOLOAD_FINDER.find(&bytes[pos..]) {
         let abs = pos + idx;
-        if is_skipped(mask, abs) {
-            pos = abs + 1;
-            continue;
-        }
-        if abs > 0 && is_word_char(bytes[abs - 1]) {
-            pos = abs + 1;
-            continue;
-        }
-        let mut i = abs + 8;
-        if i < bytes.len() && is_word_char(bytes[i]) {
-            pos = abs + 1;
-            continue;
-        }
-        i = skip_whitespace(bytes, i);
-        if i < bytes.len() && bytes[i] == b'(' {
-            i += 1;
-        }
-        i = skip_whitespace(bytes, i);
-        if i >= bytes.len() || bytes[i] != b':' {
-            pos = abs + 1;
-            continue;
-        }
-        i += 1;
-        let sym_start = i;
-        while i < bytes.len() && is_word_char(bytes[i]) {
-            i += 1;
-        }
-        if i == sym_start {
-            pos = abs + 1;
-            continue;
-        }
-        i = skip_whitespace(bytes, i);
-        if i >= bytes.len() || bytes[i] != b',' {
-            pos = abs + 1;
-            continue;
-        }
-        i += 1;
-        i = skip_whitespace(bytes, i);
-        if let Some((s, _end)) = extract_quoted(bytes, i) {
-            if let Ok(name) = std::str::from_utf8(s) {
-                results.push(name.to_string());
-            }
-        }
+        parse_autoload_at(bytes, mask, abs, results);
         pos = abs + 1;
     }
 }
 
+#[cfg(test)]
 fn scan_gem_bin_filtered(bytes: &[u8], mask: &[bool], results: &mut Vec<String>) {
     let mut pos = 0;
     while let Some(idx) = GEM_DOT_FINDER.find(&bytes[pos..]) {
         let abs = pos + idx;
-        if is_skipped(mask, abs) {
-            pos = abs + 1;
-            continue;
-        }
-        let mut i = abs + 4;
-        if i + 17 <= bytes.len() && &bytes[i..i + 17] == b"activate_bin_path" {
-            i += 17;
-        } else if i + 8 <= bytes.len() && &bytes[i..i + 8] == b"bin_path" {
-            i += 8;
-        } else {
-            pos = abs + 1;
-            continue;
-        }
-        i = skip_whitespace(bytes, i);
-        if i >= bytes.len() || bytes[i] != b'(' {
-            pos = abs + 1;
-            continue;
-        }
-        i += 1;
-        i = skip_whitespace(bytes, i);
-        if let Some((s, _end)) = extract_quoted(bytes, i) {
-            if let Ok(name) = std::str::from_utf8(s) {
-                results.push(name.to_string());
-            }
-        }
+        parse_gem_bin_at(bytes, mask, abs, results);
         pos = abs + 1;
+    }
+}
+
+// ── Per-token parsers ───────────────────────────────────────────────────────
+// Each `parse_*_at` mirrors the body of the historical `scan_*_filtered` loop
+// for a single already-located seed at byte position `abs`. Shared by both the
+// legacy per-token scanners (kept for existing unit tests) and the fused pass
+// (`scan_ruby_tokens_fused`). Behavior is byte-for-byte identical.
+
+/// Handle a `require` seed at `abs` (0-based byte position of the `r`).
+#[inline]
+fn parse_require_at(bytes: &[u8], mask: &[bool], abs: usize, results: &mut Vec<String>) {
+    if is_skipped(mask, abs) {
+        return;
+    }
+    if abs > 0 && is_word_char(bytes[abs - 1]) {
+        return;
+    }
+    let mut i = abs + 7;
+    if i + 11 <= bytes.len() && &bytes[i..i + 11] == b"_dependency" {
+        i += 11;
+    }
+    if i < bytes.len() && is_word_char(bytes[i]) {
+        return;
+    }
+    i = skip_whitespace(bytes, i);
+    if i < bytes.len() && bytes[i] == b'(' {
+        i += 1;
+    }
+    i = skip_whitespace(bytes, i);
+    if let Some((s, _end)) = extract_quoted(bytes, i) {
+        if let Ok(name) = std::str::from_utf8(s) {
+            results.push(name.to_string());
+        }
+    }
+}
+
+/// Handle an `autoload` seed at `abs`.
+#[inline]
+fn parse_autoload_at(bytes: &[u8], mask: &[bool], abs: usize, results: &mut Vec<String>) {
+    if is_skipped(mask, abs) {
+        return;
+    }
+    if abs > 0 && is_word_char(bytes[abs - 1]) {
+        return;
+    }
+    let mut i = abs + 8;
+    if i < bytes.len() && is_word_char(bytes[i]) {
+        return;
+    }
+    i = skip_whitespace(bytes, i);
+    if i < bytes.len() && bytes[i] == b'(' {
+        i += 1;
+    }
+    i = skip_whitespace(bytes, i);
+    if i >= bytes.len() || bytes[i] != b':' {
+        return;
+    }
+    i += 1;
+    let sym_start = i;
+    while i < bytes.len() && is_word_char(bytes[i]) {
+        i += 1;
+    }
+    if i == sym_start {
+        return;
+    }
+    i = skip_whitespace(bytes, i);
+    if i >= bytes.len() || bytes[i] != b',' {
+        return;
+    }
+    i += 1;
+    i = skip_whitespace(bytes, i);
+    if let Some((s, _end)) = extract_quoted(bytes, i) {
+        if let Ok(name) = std::str::from_utf8(s) {
+            results.push(name.to_string());
+        }
+    }
+}
+
+/// Handle a `Gem.` seed at `abs`.
+#[inline]
+fn parse_gem_bin_at(bytes: &[u8], mask: &[bool], abs: usize, results: &mut Vec<String>) {
+    if is_skipped(mask, abs) {
+        return;
+    }
+    let mut i = abs + 4;
+    if i + 17 <= bytes.len() && &bytes[i..i + 17] == b"activate_bin_path" {
+        i += 17;
+    } else if i + 8 <= bytes.len() && &bytes[i..i + 8] == b"bin_path" {
+        i += 8;
+    } else {
+        return;
+    }
+    i = skip_whitespace(bytes, i);
+    if i >= bytes.len() || bytes[i] != b'(' {
+        return;
+    }
+    i += 1;
+    i = skip_whitespace(bytes, i);
+    if let Some((s, _end)) = extract_quoted(bytes, i) {
+        if let Ok(name) = std::str::from_utf8(s) {
+            results.push(name.to_string());
+        }
     }
 }
 
@@ -1006,64 +1058,105 @@ fn scan_modules_filtered_into(
     }
 }
 
+#[cfg(test)]
 fn scan_bundler_require_filtered(
     bytes: &[u8],
     mask: &[bool],
     bundler_groups: &mut Vec<String>,
     bundler_require_all: &mut bool,
 ) {
-    static GROUP_SYM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r":(\w+)").unwrap());
     let mut pos = 0;
     while let Some(idx) = BUNDLER_REQUIRE_FINDER.find(&bytes[pos..]) {
         let abs = pos + idx;
-        if is_skipped(mask, abs) {
-            pos = abs + 1;
-            continue;
-        }
-        let after = abs + 15;
-        if after < bytes.len() && is_word_char(bytes[after]) {
-            pos = abs + 1;
-            continue;
-        }
-        let mut end = after;
-        while end < bytes.len() && bytes[end] != b'\n' {
-            end += 1;
-        }
-        let raw = std::str::from_utf8(&bytes[after..end]).unwrap_or("").trim();
-        // Fix #2: strip an inline `#` comment from the captured tail before
-        // applying GROUP_SYM_RE so that
-        //   Bundler.require(:default) # :test removed
-        // does not capture `:test` from the comment. We must respect string
-        // literals so a `#` inside `"..."` / `'...'` doesn't terminate.
-        let rest_owned = strip_inline_comment(raw);
-        let rest = rest_owned.trim();
-        let rest_inner = rest.strip_prefix('(').map(|s| s.trim()).unwrap_or(rest);
+        parse_bundler_require_at(bytes, mask, abs, bundler_groups, bundler_require_all);
+        pos = abs + 1;
+    }
+}
 
-        // Fix #1: `Bundler.require`, `Bundler.require()`, `Bundler.require( )`
-        // and `Bundler.require(\n)` all mean "auto-require the :default group".
-        // Detect the "no args" form before falling through to group extraction.
-        let is_empty_call = rest.is_empty() || rest == "(" || rest == "()" || rest == "( )" || {
-            let r = rest_inner.trim_start();
-            let r = r.strip_prefix(')').map(|s| s.trim()).unwrap_or(r);
-            rest.starts_with('(') && r.is_empty()
-        };
+/// Handle a `Bundler.require` seed at `abs`.
+#[inline]
+fn parse_bundler_require_at(
+    bytes: &[u8],
+    mask: &[bool],
+    abs: usize,
+    bundler_groups: &mut Vec<String>,
+    bundler_require_all: &mut bool,
+) {
+    static GROUP_SYM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r":(\w+)").unwrap());
+    if is_skipped(mask, abs) {
+        return;
+    }
+    let after = abs + 15;
+    if after < bytes.len() && is_word_char(bytes[after]) {
+        return;
+    }
+    let mut end = after;
+    while end < bytes.len() && bytes[end] != b'\n' {
+        end += 1;
+    }
+    let raw = std::str::from_utf8(&bytes[after..end]).unwrap_or("").trim();
+    // Fix #2: strip an inline `#` comment from the captured tail before
+    // applying GROUP_SYM_RE so that
+    //   Bundler.require(:default) # :test removed
+    // does not capture `:test` from the comment. We must respect string
+    // literals so a `#` inside `"..."` / `'...'` doesn't terminate.
+    let rest_owned = strip_inline_comment(raw);
+    let rest = rest_owned.trim();
+    let rest_inner = rest.strip_prefix('(').map(|s| s.trim()).unwrap_or(rest);
 
-        if rest.contains("Rails.groups") || rest.contains("Rails.env") {
-            *bundler_require_all = true;
-        } else {
-            if is_empty_call || rest_inner.starts_with('*') {
-                bundler_groups.push("default".to_string());
-                if let Some(var) = splat_var_name(rest_inner) {
-                    if push_rails_groups_for_splat_var(bytes, var, bundler_groups) {
-                        *bundler_require_all = true;
-                    }
+    // Fix #1: `Bundler.require`, `Bundler.require()`, `Bundler.require( )`
+    // and `Bundler.require(\n)` all mean "auto-require the :default group".
+    // Detect the "no args" form before falling through to group extraction.
+    let is_empty_call = rest.is_empty() || rest == "(" || rest == "()" || rest == "( )" || {
+        let r = rest_inner.trim_start();
+        let r = r.strip_prefix(')').map(|s| s.trim()).unwrap_or(r);
+        rest.starts_with('(') && r.is_empty()
+    };
+
+    if rest.contains("Rails.groups") || rest.contains("Rails.env") {
+        *bundler_require_all = true;
+    } else {
+        if is_empty_call || rest_inner.starts_with('*') {
+            bundler_groups.push("default".to_string());
+            if let Some(var) = splat_var_name(rest_inner) {
+                if push_rails_groups_for_splat_var(bytes, var, bundler_groups) {
+                    *bundler_require_all = true;
                 }
             }
-            for g in GROUP_SYM_RE.captures_iter(rest) {
-                bundler_groups.push(g[1].to_string());
-            }
         }
-        pos = abs + 1;
+        for g in GROUP_SYM_RE.captures_iter(rest) {
+            bundler_groups.push(g[1].to_string());
+        }
+    }
+}
+
+/// Fused Aho-Corasick pass that visits every `require` / `autoload` / `Gem.` /
+/// `Bundler.require` seed in a single scan and dispatches to the same
+/// per-position parsers used by the individual `scan_*_filtered` loops.
+///
+/// Overlapping iteration is required because `Bundler.require` contains
+/// `require`; both matches are surfaced so that the historical (and
+/// tested-for) behaviour of `parse_require_at` running on the inner `require`
+/// is preserved — it silently discards the match when no quoted argument
+/// follows, exactly as the four independent `memmem` passes did.
+fn scan_ruby_tokens_fused(
+    bytes: &[u8],
+    mask: &[bool],
+    requires: &mut Vec<String>,
+    bundler_groups: &mut Vec<String>,
+    bundler_require_all: &mut bool,
+) {
+    for mat in FUSED_TOKEN_AC.find_overlapping_iter(bytes) {
+        let abs = mat.start();
+        match mat.pattern().as_usize() {
+            FUSED_PATTERN_REQUIRE => parse_require_at(bytes, mask, abs, requires),
+            FUSED_PATTERN_AUTOLOAD => parse_autoload_at(bytes, mask, abs, requires),
+            FUSED_PATTERN_GEM_DOT => parse_gem_bin_at(bytes, mask, abs, requires),
+            FUSED_PATTERN_BUNDLER_REQUIRE => {
+                parse_bundler_require_at(bytes, mask, abs, bundler_groups, bundler_require_all)
+            }
+            _ => unreachable!("unexpected fused token pattern id"),
+        }
     }
 }
 
@@ -1620,10 +1713,7 @@ fn scan_file(
         LineCommentKind::Hash
     };
 
-    let has_ruby_scan_tokens = REQUIRE_FINDER.find(bytes).is_some()
-        || AUTOLOAD_FINDER.find(bytes).is_some()
-        || GEM_DOT_FINDER.find(bytes).is_some()
-        || BUNDLER_REQUIRE_FINDER.find(bytes).is_some();
+    let has_ruby_scan_tokens = FUSED_TOKEN_AC.find(bytes).is_some();
 
     // YAML does not use module scanning, so files without Ruby scan tokens can
     // skip the full-size comment/string mask and all four Ruby token scanners.
@@ -1638,10 +1728,17 @@ fn scan_file(
     let mut bundler_require_all = false;
 
     if has_ruby_scan_tokens {
-        scan_requires_filtered(bytes, &mask, &mut requires);
-        scan_autoloads_filtered(bytes, &mask, &mut requires);
-        scan_gem_bin_filtered(bytes, &mask, &mut requires);
-        scan_bundler_require_filtered(bytes, &mask, &mut bundler_groups, &mut bundler_require_all);
+        // Issue #13 item 1: fuse the four independent seed searches
+        // (`require` / `autoload` / `Gem.` / `Bundler.require`) into one
+        // Aho-Corasick pass over the file. Parsing semantics for each seed
+        // are unchanged — see `parse_*_at` helpers above.
+        scan_ruby_tokens_fused(
+            bytes,
+            &mask,
+            &mut requires,
+            &mut bundler_groups,
+            &mut bundler_require_all,
+        );
     }
     // Fix #5: do NOT run the generic uppercase-token module scanner on YAML
     // files — YAML keys/values like `UserNotFound:` would otherwise be
@@ -3262,5 +3359,152 @@ mod tests {
         scan_requires_filtered(input, &__mask, &mut results);
         // The require after the supposed heredoc must still be picked up.
         assert_eq!(results, vec!["after"]);
+    }
+
+    // ── Issue #13 item 1: fused Aho-Corasick pass equivalence ──
+    //
+    // These tests exercise `scan_ruby_tokens_fused` directly and assert that
+    // the fused output matches the union of the four legacy `scan_*_filtered`
+    // scanners on the same input. Order of appearance within the returned
+    // `Vec<String>`s may differ (fused reports document-order, legacy reports
+    // token-order); we compare as multisets since downstream code aggregates
+    // into a `HashMap`/`HashSet` and is order-insensitive.
+
+    fn run_fused(input: &[u8]) -> (Vec<String>, Vec<String>, bool) {
+        let mask = build_skip_mask(input, true, LineCommentKind::Hash);
+        let mut requires = Vec::new();
+        let mut groups = Vec::new();
+        let mut require_all = false;
+        scan_ruby_tokens_fused(input, &mask, &mut requires, &mut groups, &mut require_all);
+        (requires, groups, require_all)
+    }
+
+    fn run_legacy(input: &[u8]) -> (Vec<String>, Vec<String>, bool) {
+        let mask = build_skip_mask(input, true, LineCommentKind::Hash);
+        let mut requires = Vec::new();
+        let mut groups = Vec::new();
+        let mut require_all = false;
+        scan_requires_filtered(input, &mask, &mut requires);
+        scan_autoloads_filtered(input, &mask, &mut requires);
+        scan_gem_bin_filtered(input, &mask, &mut requires);
+        scan_bundler_require_filtered(input, &mask, &mut groups, &mut require_all);
+        (requires, groups, require_all)
+    }
+
+    fn as_multiset(v: &[String]) -> std::collections::HashMap<String, usize> {
+        let mut m = std::collections::HashMap::new();
+        for s in v {
+            *m.entry(s.clone()).or_insert(0) += 1;
+        }
+        m
+    }
+
+    fn assert_fused_matches_legacy(input: &[u8], label: &str) {
+        let (fr, fg, fra) = run_fused(input);
+        let (lr, lg, lra) = run_legacy(input);
+        assert_eq!(
+            as_multiset(&fr),
+            as_multiset(&lr),
+            "{label}: fused requires differ (fused={fr:?} legacy={lr:?})"
+        );
+        assert_eq!(
+            as_multiset(&fg),
+            as_multiset(&lg),
+            "{label}: fused bundler_groups differ (fused={fg:?} legacy={lg:?})"
+        );
+        assert_eq!(fra, lra, "{label}: bundler_require_all differs");
+    }
+
+    #[test]
+    fn fused_matches_legacy_basic_mix() {
+        let input = b"require 'foo'\nautoload :Bar, 'bar/baz'\nGem.bin_path('rubocop','rubocop')\nBundler.require(:default, :test)\n";
+        assert_fused_matches_legacy(input, "basic_mix");
+    }
+
+    #[test]
+    fn fused_matches_legacy_bundler_require_contains_inner_require() {
+        // `Bundler.require` overlaps with `require`. The inner `require` must
+        // still be visited by the fused pass — even though its per-position
+        // parser will silently discard the match because no quoted argument
+        // follows (`(:default)`). This preserves historical behaviour.
+        let input = b"Bundler.require(:default)\n";
+        assert_fused_matches_legacy(input, "bundler_overlap");
+    }
+
+    #[test]
+    fn fused_matches_legacy_bundler_require_quoted_argument() {
+        // Edge case: `Bundler.require('foo')` — the inner `require` parser
+        // sees a quoted arg and emits "foo" as a require. This is legacy
+        // behavior; the fused pass must reproduce it exactly.
+        let input = b"Bundler.require('foo')\n";
+        let (fr, _fg, _fra) = run_fused(input);
+        let (lr, _lg, _lra) = run_legacy(input);
+        assert_eq!(as_multiset(&fr), as_multiset(&lr));
+        assert!(
+            fr.iter().any(|s| s == "foo"),
+            "expected inner require to emit 'foo'"
+        );
+    }
+
+    #[test]
+    fn fused_matches_legacy_comments_and_heredocs() {
+        let input = b"# require 'x'\n=begin\nrequire 'y'\nautoload :Y, 'y'\n=end\ntext = <<~HD\n  Bundler.require(:notreal)\nHD\nrequire 'real'\nautoload :Real, 'real'\n";
+        assert_fused_matches_legacy(input, "comments_heredocs");
+    }
+
+    #[test]
+    fn fused_matches_legacy_word_boundary_negatives() {
+        // Non-tokens that should NOT match: `required`, `require_relative`,
+        // `autoloader`, `Gem.const_get`, `Bundler.required`.
+        let input = b"required = 1\nrequire_relative 'x'\nautoloader.call\nGem.const_get('Foo')\nBundler.required(:x)\nrequire 'ok'\n";
+        assert_fused_matches_legacy(input, "word_boundaries");
+    }
+
+    #[test]
+    fn fused_matches_legacy_gem_bin_variants() {
+        let input = b"Gem.bin_path('a','a')\nGem.activate_bin_path('b','b')\nGem.other('c','c')\n";
+        assert_fused_matches_legacy(input, "gem_bin_variants");
+    }
+
+    #[test]
+    fn fused_matches_legacy_bundler_rails_groups_splat() {
+        let input =
+            b"groups = Rails.groups(:assets => %w(development test))\nBundler.require(*groups)\n";
+        assert_fused_matches_legacy(input, "bundler_splat_rails_groups");
+    }
+
+    #[test]
+    fn fused_matches_legacy_bundler_empty_variants() {
+        for (label, src) in &[
+            ("no_parens", &b"Bundler.require\n"[..]),
+            ("empty_parens", &b"Bundler.require()\n"[..]),
+            ("space_parens", &b"Bundler.require( )\n"[..]),
+            ("rails_groups", &b"Bundler.require(*Rails.groups)\n"[..]),
+        ] {
+            assert_fused_matches_legacy(src, label);
+        }
+    }
+
+    #[test]
+    fn fused_matches_legacy_many_tokens_dense() {
+        // A synthetic block with lots of interleaved tokens plus noise.
+        let mut buf = Vec::new();
+        for i in 0..50 {
+            buf.extend_from_slice(format!("require 'gem_{i}'\n").as_bytes());
+            buf.extend_from_slice(format!("autoload :M{i}, 'm_{i}'\n").as_bytes());
+            buf.extend_from_slice(format!("Gem.bin_path('bin_{i}','bin_{i}')\n").as_bytes());
+            if i % 10 == 0 {
+                buf.extend_from_slice(b"Bundler.require(:default)\n");
+            }
+            buf.extend_from_slice(b"# require 'skip_me'\n");
+        }
+        assert_fused_matches_legacy(&buf, "dense_50x");
+    }
+
+    #[test]
+    fn fused_no_tokens_yields_empty() {
+        let input = b"module Foo\n  class Bar\n  end\nend\n";
+        let (fr, fg, fra) = run_fused(input);
+        assert!(fr.is_empty() && fg.is_empty() && !fra);
     }
 }
