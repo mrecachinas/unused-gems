@@ -355,10 +355,20 @@ fn main() {
         )
     );
 
-    // 4. First pass match on require paths only (no module names yet)
+    // 4. First pass match on require paths only (no module names yet).
+    // Build the shared MatchIndexes once and reuse across the initial pass
+    // and the lazy rematch below to avoid rebuilding require/module buckets.
+    let match_indexes = timed!(
+        "build_match_indexes",
+        matcher::MatchIndexes::build(&scan_results)
+    );
     let mut results = timed!(
         "match_gem_usage",
-        matcher::match_gem_usage(&gems, &scan_results)
+        matcher::match_gem_subset_with_indexes(
+            &gems,
+            &(0..gems.len()).collect::<Vec<_>>(),
+            &match_indexes,
+        )
     );
 
     // 4b. Merge database adapter evidence (computed in concurrent init)
@@ -409,9 +419,11 @@ fn main() {
                 gems[i].module_names = modules;
             }
         });
-        // Re-match only unresolved gems with module names
+        // Re-match only unresolved gems with module names, reusing the
+        // MatchIndexes built for the initial pass.
         timed!("rematch_unresolved", {
-            let updated = matcher::match_gem_subset(&gems, &unresolved, &scan_results);
+            let updated =
+                matcher::match_gem_subset_with_indexes(&gems, &unresolved, &match_indexes);
             for (name, new_result) in updated {
                 if let Some(existing) = results.get(&name) {
                     if existing.status != GemStatus::Used {

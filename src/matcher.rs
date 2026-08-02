@@ -8,17 +8,28 @@ use crate::types::{Evidence, GemEntry, GemResult, GemStatus, ScanResults};
 type ModuleEntry<'a> = (String, String, &'a HashSet<String>);
 
 /// Shared indexes built once from scan results and reused across all gem matching.
-struct MatchIndexes<'a> {
+///
+/// Buckets in `prefix_map` and `modules_by_top` are stored **sorted** so that
+/// per-pattern lookups can use `partition_point` to jump directly to the
+/// candidate range and break as soon as the sort order rules out further
+/// matches, avoiding a full linear scan of the bucket.
+pub struct MatchIndexes<'a> {
     requires: &'a HashMap<String, HashSet<String>>,
+    /// Requires bucketed by their top "/" segment, each bucket sorted by
+    /// require path so that sub-require prefix scans can partition and break.
     prefix_map: HashMap<&'a str, Vec<(&'a str, &'a HashSet<String>)>>,
-    /// Modules keyed by the lowercased top "::" segment of the module name.
+    /// Modules keyed by the lowercased top "::" segment of the module name;
+    /// each bucket sorted by the lowercased full name.
     modules_by_top: HashMap<String, Vec<ModuleEntry<'a>>>,
     bundler_groups: &'a HashSet<String>,
     bundler_require_all: bool,
 }
 
 impl<'a> MatchIndexes<'a> {
-    fn build(scan_results: &'a ScanResults) -> Self {
+    /// Build reusable match indexes from scan results. This work is O(N log N)
+    /// in the number of scanned requires+modules and is intended to be shared
+    /// across the initial matching pass and any lazy rematch pass.
+    pub fn build(scan_results: &'a ScanResults) -> Self {
         let requires = &scan_results.requires;
 
         let mut prefix_map: HashMap<&str, Vec<(&str, &HashSet<String>)>> = HashMap::new();
@@ -28,6 +39,9 @@ impl<'a> MatchIndexes<'a> {
                 .entry(top_segment)
                 .or_default()
                 .push((req_name.as_str(), files));
+        }
+        for bucket in prefix_map.values_mut() {
+            bucket.sort_unstable_by(|a, b| a.0.cmp(b.0));
         }
 
         let mut modules_by_top: HashMap<String, Vec<ModuleEntry>> = HashMap::new();
@@ -42,6 +56,9 @@ impl<'a> MatchIndexes<'a> {
                 .entry(top)
                 .or_default()
                 .push((lowered, name.clone(), files));
+        }
+        for bucket in modules_by_top.values_mut() {
+            bucket.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         }
 
         MatchIndexes {
@@ -91,20 +108,22 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
             found_files.extend(files.iter().cloned());
         }
 
-        // Check sub-requires via prefix map
+        // Check sub-requires via prefix map (sorted bucket + partition_point + early break).
         let top = req_path.split('/').next().unwrap_or(req_path);
         if let Some(entries) = indexes.prefix_map.get(top) {
             let prefix = format!("{}/", req_path);
-            for (req_name, files) in entries {
-                if req_name.starts_with(&prefix) {
-                    for f in *files {
-                        evidence.push(Evidence::Require {
-                            path: req_name.to_string(),
-                            file: f.clone(),
-                        });
-                    }
-                    found_files.extend(files.iter().cloned());
+            let start = entries.partition_point(|(name, _)| *name < prefix.as_str());
+            for (req_name, files) in &entries[start..] {
+                if !req_name.starts_with(&prefix) {
+                    break;
                 }
+                for f in *files {
+                    evidence.push(Evidence::Require {
+                        path: req_name.to_string(),
+                        file: f.clone(),
+                    });
+                }
+                found_files.extend(files.iter().cloned());
             }
         }
     }
@@ -134,26 +153,37 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
         };
         let mod_len = mod_down.len();
         let mod_bytes = mod_down.as_bytes();
-        for (name_down, original_name, files) in entries {
+        // Sorted bucket → jump straight to entries >= mod_down. Break only when
+        // an entry no longer starts with `mod_down` (past the possible-match
+        // window). Intermediate entries that share the prefix but aren't
+        // matches (e.g. `mod_down` followed by a digit) can sort between
+        // exact and `mod_down::...` descendants, so we must skip past them
+        // without breaking.
+        let start = entries.partition_point(|(name_down, _, _)| name_down.as_str() < &*mod_down);
+        for (name_down, original_name, files) in &entries[start..] {
+            let nb = name_down.as_bytes();
+            if !nb.starts_with(mod_bytes) {
+                break;
+            }
             // Match either an exact module name or a `mod_down::...` descendant,
             // without allocating a `mod_down + "::"` string each iteration.
-            let nb = name_down.as_bytes();
             let matches = if nb.len() == mod_len {
-                nb == mod_bytes
-            } else if nb.len() > mod_len + 2 && nb.starts_with(mod_bytes) {
+                true
+            } else if nb.len() > mod_len + 2 {
                 nb[mod_len] == b':' && nb[mod_len + 1] == b':'
             } else {
                 false
             };
-            if matches {
-                for f in *files {
-                    evidence.push(Evidence::Module {
-                        name: original_name.clone(),
-                        file: f.clone(),
-                    });
-                }
-                found_files.extend(files.iter().cloned());
+            if !matches {
+                continue;
             }
+            for f in *files {
+                evidence.push(Evidence::Module {
+                    name: original_name.clone(),
+                    file: f.clone(),
+                });
+            }
+            found_files.extend(files.iter().cloned());
         }
     }
 
@@ -190,15 +220,14 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
     }
 }
 
-/// Match a subset of gems (by index) against scan results. Builds shared indexes once
-/// and processes gems in parallel via rayon.
-pub fn match_gem_subset(
+/// Match a subset of gems (by index) against precomputed shared indexes.
+/// Prefer this entry point when the caller can share indexes across multiple
+/// passes (e.g. initial matching and lazy rematch after module discovery).
+pub fn match_gem_subset_with_indexes(
     gems: &[GemEntry],
     indices: &[usize],
-    scan_results: &ScanResults,
+    indexes: &MatchIndexes<'_>,
 ) -> HashMap<String, GemResult> {
-    let indexes = MatchIndexes::build(scan_results);
-
     // Precompute per-gem lowercased forms once (avoids repeated allocations
     // inside the parallel match loop and per inner pattern iteration).
     let metas: Vec<GemMeta> = indices
@@ -213,12 +242,26 @@ pub fn match_gem_subset(
             let gem_entry = &gems[i];
             (
                 gem_entry.name.clone(),
-                build_gem_result(gem_entry, meta, &indexes),
+                build_gem_result(gem_entry, meta, indexes),
             )
         })
         .collect()
 }
 
+/// Match a subset of gems (by index) against scan results. Builds shared indexes once
+/// and processes gems in parallel via rayon. Retained for callers that do not
+/// need to share indexes across passes (unit tests, benches, external callers).
+#[allow(dead_code)]
+pub fn match_gem_subset(
+    gems: &[GemEntry],
+    indices: &[usize],
+    scan_results: &ScanResults,
+) -> HashMap<String, GemResult> {
+    let indexes = MatchIndexes::build(scan_results);
+    match_gem_subset_with_indexes(gems, indices, &indexes)
+}
+
+#[allow(dead_code)]
 pub fn match_gem_usage(
     gems: &[GemEntry],
     scan_results: &ScanResults,
