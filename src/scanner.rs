@@ -38,7 +38,7 @@ static BUNDLER_REQUIRE_FINDER: Lazy<memmem::Finder<'static>> =
 /// Drives `build_skip_mask` so that Slim/Haml comment lines are skipped
 /// even though they don't start with `#`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum LineCommentKind {
+pub(crate) enum LineCommentKind {
     /// `#` — Ruby, YAML, ERB, shell, generic. Also tracks inline `#` comments.
     Hash,
     /// `/` — Slim line comments.
@@ -406,7 +406,11 @@ fn is_commented(bytes: &[u8], pos: usize, block_ranges: &[(usize, usize)]) -> bo
 /// String literal interiors are masked regardless of `line_kind` so that fix
 /// #3 (`raise "Please require 'oauth2'"` not detected as a require) holds for
 /// both Ruby and the templating dialects.
-fn build_skip_mask(bytes: &[u8], is_ruby: bool, line_kind: LineCommentKind) -> Vec<bool> {
+pub(crate) fn build_skip_mask(
+    bytes: &[u8],
+    is_ruby: bool,
+    line_kind: LineCommentKind,
+) -> Vec<bool> {
     let mut mask = vec![false; bytes.len()];
 
     // Pass 1: heredoc + =begin/=end ranges (Ruby only).
@@ -922,7 +926,126 @@ fn scan_gem_bin_filtered(bytes: &[u8], mask: &[bool], results: &mut Vec<String>)
     }
 }
 
-fn scan_modules_filtered_into(
+// ── SIMD-accelerated ASCII uppercase scan ────────────────────────────────────
+//
+// `scan_modules_filtered_into` spends most of its time skipping over runs of
+// non-uppercase bytes to reach the next candidate module-start. The scalar
+// `while !b.is_ascii_uppercase() { i += 1 }` loop is not covered by
+// `memchr`/`memmem`/Aho-Corasick because it is a byte-*class* scan (26 bytes)
+// rather than a fixed literal.
+//
+// `find_ascii_upper(bytes, start)` returns the absolute index of the next byte
+// b with `b'A' <= b <= b'Z'` at or after `start`, or `None`. It is
+// semantically equivalent to:
+//
+//     bytes[start..].iter().position(|&b| b.is_ascii_uppercase()).map(|p| p + start)
+//
+// It uses target-specific SIMD in 16-byte chunks (NEON on aarch64, SSE2 on
+// x86_64) with a scalar fallback for the tail and for other architectures.
+//
+// Safety: both SIMD paths use unaligned loads guarded by an explicit
+// `i + 16 <= len` bound check; the hit is decoded through a safe stack buffer
+// (NEON) or `movemask` bitmask (SSE2). NEON is a baseline aarch64 feature and
+// SSE2 is a baseline x86_64 feature, so runtime detection is unnecessary.
+
+/// Scalar reference implementation: also the fallback for non-SIMD targets.
+/// Kept `pub` so the differential correctness test can call it directly.
+#[inline]
+pub(crate) fn find_ascii_upper_scalar(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_uppercase() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn find_ascii_upper_neon(bytes: &[u8], start: usize) -> Option<usize> {
+    use std::arch::aarch64::*;
+    let len = bytes.len();
+    let mut i = start;
+    let a = vdupq_n_u8(b'A');
+    let z = vdupq_n_u8(b'Z');
+    while i + 16 <= len {
+        let v = vld1q_u8(bytes.as_ptr().add(i));
+        let ge = vcgeq_u8(v, a);
+        let le = vcleq_u8(v, z);
+        let m = vandq_u8(ge, le);
+        if vmaxvq_u8(m) != 0 {
+            let mut out = [0u8; 16];
+            vst1q_u8(out.as_mut_ptr(), m);
+            for (k, &b) in out.iter().enumerate() {
+                if b != 0 {
+                    return Some(i + k);
+                }
+            }
+        }
+        i += 16;
+    }
+    find_ascii_upper_scalar(bytes, i)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_arch = "aarch64")))]
+#[target_feature(enable = "sse2")]
+unsafe fn find_ascii_upper_sse2(bytes: &[u8], start: usize) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let len = bytes.len();
+    let mut i = start;
+    // b is uppercase iff  saturating_sub(b, 'Z')  == 0  AND
+    //                     saturating_sub('A' - 1, b) == 0.
+    // OR the two saturating subs together; the result is zero exactly when b is
+    // in [A..Z]. Compare against zero with `cmpeq_epi8` and extract via
+    // `movemask_epi8`.
+    let a_minus_1 = _mm_set1_epi8((b'A' - 1) as i8);
+    let z = _mm_set1_epi8(b'Z' as i8);
+    let zero = _mm_setzero_si128();
+    while i + 16 <= len {
+        let v = _mm_loadu_si128(bytes.as_ptr().add(i) as *const __m128i);
+        let hi = _mm_subs_epu8(v, z);
+        let lo = _mm_subs_epu8(a_minus_1, v);
+        let m = _mm_or_si128(hi, lo);
+        let is_zero = _mm_cmpeq_epi8(m, zero);
+        let bits = _mm_movemask_epi8(is_zero) as u32;
+        if bits != 0 {
+            return Some(i + bits.trailing_zeros() as usize);
+        }
+        i += 16;
+    }
+    find_ascii_upper_scalar(bytes, i)
+}
+
+/// Return the absolute index of the next ASCII uppercase byte at or after
+/// `start`, or `None`. See module-level comment for semantics and safety.
+#[inline]
+pub(crate) fn find_ascii_upper(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() {
+        return None;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is a baseline feature on aarch64; the inner function's
+        // only unsafe operations are 16-byte unaligned loads guarded by
+        // `i + 16 <= len`.
+        unsafe { find_ascii_upper_neon(bytes, start) }
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_arch = "aarch64")))]
+    {
+        // SAFETY: SSE2 is a baseline feature on x86_64; the inner function's
+        // only unsafe operations are 16-byte unaligned loads guarded by
+        // `i + 16 <= len`.
+        unsafe { find_ascii_upper_sse2(bytes, start) }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        find_ascii_upper_scalar(bytes, start)
+    }
+}
+
+pub(crate) fn scan_modules_filtered_into(
     bytes: &[u8],
     mask: &[bool],
     modules: &mut HashMap<String, HashSet<Arc<str>>>,
@@ -931,9 +1054,10 @@ fn scan_modules_filtered_into(
     let mut i = 0;
     let len = bytes.len();
     while i < len {
-        // Fast skip non-uppercase bytes
-        while i < len && !bytes[i].is_ascii_uppercase() {
-            i += 1;
+        // Fast skip non-uppercase bytes (SIMD-accelerated on aarch64/x86_64).
+        match find_ascii_upper(bytes, i) {
+            Some(pos) => i = pos,
+            None => break,
         }
         if i >= len {
             break;
