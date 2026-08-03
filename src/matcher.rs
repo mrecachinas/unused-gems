@@ -8,10 +8,18 @@ use crate::types::{Evidence, GemEntry, GemResult, GemStatus, ScanResults};
 type ModuleEntry<'a> = (String, String, &'a HashSet<String>);
 
 /// Shared indexes built once from scan results and reused across all gem matching.
+///
+/// Buckets in `prefix_map` and `modules_by_top` are stored **sorted** so that
+/// per-pattern lookups can use `partition_point` to jump directly to the
+/// candidate range and stop scanning as soon as the sort order rules out
+/// further matches, instead of doing a full linear scan of the bucket.
 struct MatchIndexes<'a> {
     requires: &'a HashMap<String, HashSet<String>>,
+    /// Requires bucketed by their top "/" segment, each bucket sorted by
+    /// require path so that sub-require prefix scans can partition and break.
     prefix_map: HashMap<&'a str, Vec<(&'a str, &'a HashSet<String>)>>,
-    /// Modules keyed by the lowercased top "::" segment of the module name.
+    /// Modules keyed by the lowercased top "::" segment of the module name;
+    /// each bucket sorted by the lowercased full name.
     modules_by_top: HashMap<String, Vec<ModuleEntry<'a>>>,
     bundler_groups: &'a HashSet<String>,
     bundler_require_all: bool,
@@ -29,6 +37,9 @@ impl<'a> MatchIndexes<'a> {
                 .or_default()
                 .push((req_name.as_str(), files));
         }
+        for bucket in prefix_map.values_mut() {
+            bucket.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        }
 
         let mut modules_by_top: HashMap<String, Vec<ModuleEntry>> = HashMap::new();
         for (name, files) in &scan_results.modules {
@@ -42,6 +53,9 @@ impl<'a> MatchIndexes<'a> {
                 .entry(top)
                 .or_default()
                 .push((lowered, name.clone(), files));
+        }
+        for bucket in modules_by_top.values_mut() {
+            bucket.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         }
 
         MatchIndexes {
@@ -91,20 +105,22 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
             found_files.extend(files.iter().cloned());
         }
 
-        // Check sub-requires via prefix map
+        // Check sub-requires via prefix map (sorted bucket + partition_point + early break).
         let top = req_path.split('/').next().unwrap_or(req_path);
         if let Some(entries) = indexes.prefix_map.get(top) {
             let prefix = format!("{}/", req_path);
-            for (req_name, files) in entries {
-                if req_name.starts_with(&prefix) {
-                    for f in *files {
-                        evidence.push(Evidence::Require {
-                            path: req_name.to_string(),
-                            file: f.clone(),
-                        });
-                    }
-                    found_files.extend(files.iter().cloned());
+            let start = entries.partition_point(|(name, _)| *name < prefix.as_str());
+            for (req_name, files) in &entries[start..] {
+                if !req_name.starts_with(&prefix) {
+                    break;
                 }
+                for f in *files {
+                    evidence.push(Evidence::Require {
+                        path: req_name.to_string(),
+                        file: f.clone(),
+                    });
+                }
+                found_files.extend(files.iter().cloned());
             }
         }
     }
@@ -134,26 +150,37 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
         };
         let mod_len = mod_down.len();
         let mod_bytes = mod_down.as_bytes();
-        for (name_down, original_name, files) in entries {
+        // Sorted bucket → jump straight to entries >= mod_down. Break only when
+        // an entry no longer starts with `mod_down` (past the possible-match
+        // window). Intermediate entries that share the prefix but aren't
+        // matches (e.g. `mod_down` followed by a digit, `aws::s30` for
+        // pattern `aws::s3`) can sort between exact and `mod_down::...`
+        // descendants, so they must be skipped without breaking.
+        let start = entries.partition_point(|(name_down, _, _)| name_down.as_str() < &*mod_down);
+        for (name_down, original_name, files) in &entries[start..] {
+            let nb = name_down.as_bytes();
+            if !nb.starts_with(mod_bytes) {
+                break;
+            }
             // Match either an exact module name or a `mod_down::...` descendant,
             // without allocating a `mod_down + "::"` string each iteration.
-            let nb = name_down.as_bytes();
             let matches = if nb.len() == mod_len {
-                nb == mod_bytes
-            } else if nb.len() > mod_len + 2 && nb.starts_with(mod_bytes) {
+                true
+            } else if nb.len() > mod_len + 2 {
                 nb[mod_len] == b':' && nb[mod_len + 1] == b':'
             } else {
                 false
             };
-            if matches {
-                for f in *files {
-                    evidence.push(Evidence::Module {
-                        name: original_name.clone(),
-                        file: f.clone(),
-                    });
-                }
-                found_files.extend(files.iter().cloned());
+            if !matches {
+                continue;
             }
+            for f in *files {
+                evidence.push(Evidence::Module {
+                    name: original_name.clone(),
+                    file: f.clone(),
+                });
+            }
+            found_files.extend(files.iter().cloned());
         }
     }
 
