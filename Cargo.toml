@@ -33,6 +33,10 @@ harness = false
 name = "end_to_end"
 harness = false
 
+[[bench]]
+name = "matcher"
+harness = false
+
 [profile.release]
 opt-level = 3
 lto = true

@@ -8,7 +8,12 @@ use crate::types::{Evidence, GemEntry, GemResult, GemStatus, ScanResults};
 type ModuleEntry<'a> = (String, String, &'a HashSet<String>);
 
 /// Shared indexes built once from scan results and reused across all gem matching.
-struct MatchIndexes<'a> {
+///
+/// This is exposed so that callers running multiple matching passes over the
+/// same `ScanResults` (e.g. an initial pass plus a lazy rematch after module
+/// discovery) can build the indexes once and share them, rather than paying
+/// the per-pass `HashMap` build cost twice.
+pub struct MatchIndexes<'a> {
     requires: &'a HashMap<String, HashSet<String>>,
     prefix_map: HashMap<&'a str, Vec<(&'a str, &'a HashSet<String>)>>,
     /// Modules keyed by the lowercased top "::" segment of the module name.
@@ -18,7 +23,7 @@ struct MatchIndexes<'a> {
 }
 
 impl<'a> MatchIndexes<'a> {
-    fn build(scan_results: &'a ScanResults) -> Self {
+    pub fn build(scan_results: &'a ScanResults) -> Self {
         let requires = &scan_results.requires;
 
         let mut prefix_map: HashMap<&str, Vec<(&str, &HashSet<String>)>> = HashMap::new();
@@ -190,15 +195,14 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
     }
 }
 
-/// Match a subset of gems (by index) against scan results. Builds shared indexes once
-/// and processes gems in parallel via rayon.
-pub fn match_gem_subset(
+/// Match a subset of gems (by index) against precomputed shared indexes.
+/// Prefer this entry point when the caller can share indexes across multiple
+/// passes (e.g. initial matching and lazy rematch after module discovery).
+pub fn match_gem_subset_with_indexes(
     gems: &[GemEntry],
     indices: &[usize],
-    scan_results: &ScanResults,
+    indexes: &MatchIndexes<'_>,
 ) -> HashMap<String, GemResult> {
-    let indexes = MatchIndexes::build(scan_results);
-
     // Precompute per-gem lowercased forms once (avoids repeated allocations
     // inside the parallel match loop and per inner pattern iteration).
     let metas: Vec<GemMeta> = indices
@@ -213,12 +217,26 @@ pub fn match_gem_subset(
             let gem_entry = &gems[i];
             (
                 gem_entry.name.clone(),
-                build_gem_result(gem_entry, meta, &indexes),
+                build_gem_result(gem_entry, meta, indexes),
             )
         })
         .collect()
 }
 
+/// Match a subset of gems (by index) against scan results. Builds shared indexes once
+/// and processes gems in parallel via rayon. Retained for callers that do not
+/// need to share indexes across passes (unit tests, benches, external callers).
+#[allow(dead_code)]
+pub fn match_gem_subset(
+    gems: &[GemEntry],
+    indices: &[usize],
+    scan_results: &ScanResults,
+) -> HashMap<String, GemResult> {
+    let indexes = MatchIndexes::build(scan_results);
+    match_gem_subset_with_indexes(gems, indices, &indexes)
+}
+
+#[allow(dead_code)]
 pub fn match_gem_usage(
     gems: &[GemEntry],
     scan_results: &ScanResults,
