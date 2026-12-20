@@ -176,7 +176,7 @@ fn push_unique_dir(paths: &mut Vec<PathBuf>, path: PathBuf) {
 /// only falling back to the `gem` subprocess as a last resort.
 pub fn find_gem_paths(project_dir: &Path) -> Vec<PathBuf> {
     // 1. Check .bundle/config for BUNDLE_PATH (vendored gems)
-    if let Some(bundle_path) = read_bundle_path(project_dir) {
+    if let Some(bundle_path) = configured_bundle_path(project_dir) {
         let abs = if bundle_path.is_absolute() {
             bundle_path
         } else {
@@ -269,7 +269,7 @@ fn read_bundle_path(project_dir: &Path) -> Option<PathBuf> {
         let line = line.trim();
         // Format: BUNDLE_PATH: "vendor/gems" or BUNDLE_PATH: vendor/gems
         if let Some(rest) = line.strip_prefix("BUNDLE_PATH:") {
-            let val = rest.trim().trim_matches('"').trim();
+            let val = rest.trim().trim_matches(['"', '\'']).trim();
             if !val.is_empty() {
                 return Some(PathBuf::from(val));
             }
@@ -278,13 +278,24 @@ fn read_bundle_path(project_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn configured_bundle_path(project_dir: &Path) -> Option<PathBuf> {
+    read_bundle_path(project_dir).or_else(|| env_path("BUNDLE_PATH"))
+}
+
 /// Find the gem root inside a Bundler bundle path.
 /// Bundler installs to <path>/ruby/<api_version>/. When several API versions
 /// are present, prefer the active Ruby's; otherwise pick the newest.
 fn find_bundler_gem_root(bundle_path: &Path, project_dir: &Path) -> Option<PathBuf> {
+    select_bundler_root(bundle_path, || active_ruby_api_version(project_dir))
+}
+
+fn select_bundler_root(
+    bundle_path: &Path,
+    active_api: impl FnOnce() -> Option<String>,
+) -> Option<PathBuf> {
     let candidates = bundler_api_dirs(bundle_path);
     if candidates.len() > 1 {
-        if let Some(api) = active_ruby_api_version(project_dir) {
+        if let Some(api) = active_api() {
             if let Some((path, _)) = candidates.iter().find(|(_, name)| *name == api) {
                 return Some(path.clone());
             }
@@ -837,6 +848,45 @@ pub fn build_gem_index_for_lock(
     lockfile: &Lockfile,
     current_platform: Option<&str>,
 ) -> HashMap<String, PathBuf> {
+    installed_candidates(gem_paths).select(lockfile, current_platform)
+}
+
+/// List each installation or vendor directory only once across Gemfiles.
+#[derive(Default)]
+pub struct ArtifactCandidates(HashMap<String, Vec<PathBuf>>);
+
+impl ArtifactCandidates {
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+
+    pub fn select_declared(
+        &self,
+        names: &[String],
+        lockfile: &Lockfile,
+        platform: Option<&str>,
+    ) -> HashMap<String, PathBuf> {
+        names
+            .iter()
+            .filter_map(|name| {
+                select_gem_artifact(name, self.0.get(name)?, lockfile, platform)
+                    .map(|path| (name.clone(), path))
+            })
+            .collect()
+    }
+
+    pub fn select(&self, lockfile: &Lockfile, platform: Option<&str>) -> HashMap<String, PathBuf> {
+        self.0
+            .iter()
+            .filter_map(|(name, paths)| {
+                select_gem_artifact(name, paths, lockfile, platform)
+                    .map(|path| (name.clone(), path))
+            })
+            .collect()
+    }
+}
+
+pub fn installed_candidates(gem_paths: &[PathBuf]) -> ArtifactCandidates {
     let mut candidates: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for base in gem_paths {
         let gems_dir = base.join("gems");
@@ -887,26 +937,20 @@ pub fn build_gem_index_for_lock(
         }
     }
 
-    candidates
-        .into_iter()
-        .filter_map(|(gem_name, paths)| {
-            select_gem_artifact(&gem_name, paths, lockfile, current_platform)
-                .map(|path| (gem_name, path))
-        })
-        .collect()
+    ArtifactCandidates(candidates)
 }
 
 fn select_gem_artifact(
     gem_name: &str,
-    mut candidates: Vec<PathBuf>,
+    candidates: &[PathBuf],
     lockfile: &Lockfile,
     current_platform: Option<&str>,
 ) -> Option<PathBuf> {
-    candidates.sort();
     for full_name in lockfile.preferred_registry_full_names(gem_name, current_platform) {
         if let Some(path) = candidates
             .iter()
-            .find(|path| candidate_full_name(path).as_deref() == Some(full_name.as_str()))
+            .filter(|path| candidate_full_name(path).as_deref() == Some(full_name.as_str()))
+            .min()
         {
             return Some(path.clone());
         }
@@ -915,13 +959,16 @@ fn select_gem_artifact(
         return None;
     }
 
-    candidates.into_iter().max_by(|a, b| {
-        let a_name = candidate_full_name(a).unwrap_or_default();
-        let b_name = candidate_full_name(b).unwrap_or_default();
-        let a_version = extract_gem_version(&a_name).unwrap_or_default();
-        let b_version = extract_gem_version(&b_name).unwrap_or_default();
-        compare_gem_versions(&a_version, &b_version).then_with(|| a.cmp(b))
-    })
+    candidates
+        .iter()
+        .max_by(|a, b| {
+            let a_name = candidate_full_name(a).unwrap_or_default();
+            let b_name = candidate_full_name(b).unwrap_or_default();
+            let a_version = extract_gem_version(&a_name).unwrap_or_default();
+            let b_version = extract_gem_version(&b_name).unwrap_or_default();
+            compare_gem_versions(&a_version, &b_version).then_with(|| a.cmp(b))
+        })
+        .cloned()
 }
 
 fn candidate_full_name(path: &Path) -> Option<String> {
@@ -945,6 +992,7 @@ pub fn index_declared_gem_sources(
     for gem in gems {
         match gem.source.as_ref() {
             Some(GemSource::Path(path)) => {
+                index.remove(&gem.name);
                 if looks_like_gem_source(path) {
                     index.insert(gem.name.clone(), path.clone());
                 } else {
@@ -962,12 +1010,7 @@ pub fn index_declared_gem_sources(
                         read_locked_git_sources(lockfile_paths),
                     )
                 });
-                if locked
-                    .get(&gem.name)
-                    .is_some_and(|source| !source.revision.is_empty())
-                {
-                    index.remove(&gem.name);
-                }
+                index.remove(&gem.name);
                 if let Some(path) = find_git_checkout(roots, &gem.name, url, locked.get(&gem.name))
                 {
                     index.insert(gem.name.clone(), path);
@@ -1050,7 +1093,7 @@ fn git_checkout_roots(project_dir: &Path, gem_paths: &[PathBuf]) -> Vec<PathBuf>
         project_dir.join(".bundle"),
         project_dir.join("vendor").join("bundle"),
     ];
-    if let Some(bundle_path) = read_bundle_path(project_dir) {
+    if let Some(bundle_path) = configured_bundle_path(project_dir) {
         bundle_dirs.push(if bundle_path.is_absolute() {
             bundle_path
         } else {
@@ -2041,15 +2084,19 @@ pub fn build_vendor_cache_path_index_for_lock(
     lockfile: &Lockfile,
     current_platform: Option<&str>,
 ) -> HashMap<String, PathBuf> {
+    vendor_candidates(project_dir).select(lockfile, current_platform)
+}
+
+pub fn vendor_candidates(project_dir: &Path) -> ArtifactCandidates {
     let cache_dir = project_dir.join("vendor").join("cache");
     if !cache_dir.is_dir() {
-        return HashMap::new();
+        return ArtifactCandidates::default();
     }
 
     let mut candidates: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let entries = match std::fs::read_dir(&cache_dir) {
         Ok(rd) => rd,
-        Err(_) => return HashMap::new(),
+        Err(_) => return ArtifactCandidates::default(),
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2067,13 +2114,7 @@ pub fn build_vendor_cache_path_index_for_lock(
         candidates.entry(gem_name).or_default().push(path);
     }
 
-    candidates
-        .into_iter()
-        .filter_map(|(gem_name, paths)| {
-            select_gem_artifact(&gem_name, paths, lockfile, current_platform)
-                .map(|path| (gem_name, path))
-        })
-        .collect()
+    ArtifactCandidates(candidates)
 }
 
 /// Extract metadata (require_paths, executables) from a single `.gem` tarball.
@@ -3366,13 +3407,12 @@ PLATFORMS
         for api in ["3.3.0", "3.10.0", "3.4.0"] {
             std::fs::create_dir_all(dir.path().join("ruby").join(api).join("gems")).unwrap();
         }
-        let project = dir.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join(".ruby-version"), "3.4.8\n").unwrap();
-        assert!(find_bundler_gem_root(dir.path(), &project)
-            .unwrap()
-            .ends_with("3.4.0"));
-        assert!(newest_api_dir(bundler_api_dirs(dir.path()))
+        assert!(
+            select_bundler_root(dir.path(), || api_version_from_ruby_version("3.4.8"))
+                .unwrap()
+                .ends_with("3.4.0")
+        );
+        assert!(select_bundler_root(dir.path(), || None)
             .unwrap()
             .ends_with("3.10.0"));
     }

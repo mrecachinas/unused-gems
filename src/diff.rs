@@ -10,10 +10,8 @@ pub struct BaselineGem {
 }
 
 #[derive(Debug, serde::Deserialize)]
-#[serde(untagged)]
-enum Baseline {
-    Legacy(Vec<BaselineGem>),
-    Envelope { results: Vec<BaselineGem> },
+struct Baseline {
+    results: Vec<BaselineGem>,
 }
 
 /// Read and parse a baseline produced by `-o json` (envelope or legacy array).
@@ -25,8 +23,12 @@ pub fn load_baseline(baseline_path: &str) -> Result<Vec<BaselineGem>, String> {
 }
 
 fn parse_baseline(content: &str) -> Result<Vec<BaselineGem>, serde_json::Error> {
-    serde_json::from_str::<Baseline>(content)
-        .map(|(Baseline::Legacy(results) | Baseline::Envelope { results })| results)
+    // Avoid serde's untagged buffering of every ignored file and evidence record.
+    if content.trim_start().starts_with('[') {
+        serde_json::from_str(content)
+    } else {
+        serde_json::from_str::<Baseline>(content).map(|baseline| baseline.results)
+    }
 }
 
 #[derive(Debug, Default, serde::Serialize)]

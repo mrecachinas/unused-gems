@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use memchr::memmem;
 use rayon::prelude::*;
 use regex::Regex;
 
@@ -89,85 +88,6 @@ pub(crate) fn is_script_file(rel_path: &str, file_name: &str) -> bool {
     false
 }
 
-/// Byte scanner for `bundle exec <cmd>` — returns extracted command names.
-fn scan_bundle_exec(bytes: &[u8]) -> Vec<String> {
-    let finder = memmem::Finder::new(b"bundle");
-    let mut results = Vec::new();
-    let mut pos = 0;
-    while let Some(idx) = finder.find(&bytes[pos..]) {
-        let abs = pos + idx;
-        let mut i = abs + 6; // skip "bundle"
-                             // require whitespace
-        if i >= bytes.len() || (bytes[i] != b' ' && bytes[i] != b'\t') {
-            pos = abs + 1;
-            continue;
-        }
-        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-            i += 1;
-        }
-        // expect "exec"
-        if i + 4 > bytes.len() || &bytes[i..i + 4] != b"exec" {
-            pos = abs + 1;
-            continue;
-        }
-        i += 4;
-        // require whitespace after exec
-        if i >= bytes.len() || (bytes[i] != b' ' && bytes[i] != b'\t') {
-            pos = abs + 1;
-            continue;
-        }
-        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-            i += 1;
-        }
-        // extract command name: [\w-]+
-        let cmd_start = i;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-        {
-            i += 1;
-        }
-        if i > cmd_start {
-            if let Ok(cmd) = std::str::from_utf8(&bytes[cmd_start..i]) {
-                results.push(cmd.to_string());
-            }
-        }
-        pos = abs + 1;
-    }
-    results
-}
-
-/// Byte scanner for `bin/<cmd>` or `./bin/<cmd>` — returns extracted command names.
-fn scan_bin_refs(bytes: &[u8]) -> Vec<String> {
-    let finder = memmem::Finder::new(b"bin/");
-    let mut results = Vec::new();
-    let mut pos = 0;
-    while let Some(idx) = finder.find(&bytes[pos..]) {
-        let abs = pos + idx;
-        // Check for optional "./" prefix
-        let valid_prefix = abs == 0
-            || (abs >= 2 && bytes[abs - 2] == b'.' && bytes[abs - 1] == b'/')
-            || !bytes[abs - 1].is_ascii_alphanumeric();
-        if !valid_prefix {
-            pos = abs + 1;
-            continue;
-        }
-        let mut i = abs + 4; // skip "bin/"
-        let cmd_start = i;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-        {
-            i += 1;
-        }
-        if i > cmd_start {
-            if let Ok(cmd) = std::str::from_utf8(&bytes[cmd_start..i]) {
-                results.push(cmd.to_string());
-            }
-        }
-        pos = abs + 1;
-    }
-    results
-}
-
 /// Strip an inline `#` comment from a single line (no trailing `\n`).
 /// Returns the slice up to (but not including) an unquoted `#` that's preceded
 /// by whitespace or starts the line. Tracks single/double quote state so that
@@ -226,9 +146,7 @@ fn strip_comment_lines(content: &[u8]) -> Cow<'_, [u8]> {
     let mut i = 0;
     while i < content.len() {
         let line_start = i;
-        while i < content.len() && content[i] != b'\n' {
-            i += 1;
-        }
+        i += memchr::memchr(b'\n', &content[i..]).unwrap_or(content.len() - i);
         let line_end = i;
         if i < content.len() {
             i += 1; // consume \n
@@ -733,81 +651,89 @@ impl<'a> CommandResolver<'a> {
     }
 }
 
-/// Scan non-Ruby files (Makefile, Dockerfile, CI configs, scripts)
-/// for `bundle exec <gem>` invocations and gem executables run as commands.
-/// Uses pre-collected script files from the source tree walk (single-walk mode).
+pub(crate) fn script_commands(rel_path: &str, content: &[u8]) -> Vec<String> {
+    let mut words = HashSet::new();
+    let normalized = rel_path.replace('\\', "/");
+    let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let is_mise = matches!(file_name, "mise.toml" | ".mise.toml");
+    let is_yaml = file_name.ends_with(".yml") || file_name.ends_with(".yaml");
+
+    // Parse TOML before stripping shell comments so multiline strings
+    // and escapes retain their TOML meaning.
+    let mise = is_mise.then(|| mise_commands(rel_path, content));
+    let stripped = if is_mise {
+        Cow::Borrowed(content)
+    } else {
+        strip_comment_lines(content)
+    };
+    let stripped: &[u8] = stripped.as_ref();
+
+    // Only words in command position count: arguments such as
+    // `apt-get install -y git curl` must not credit `git`/`curl` gems.
+    let commands = match &mise {
+        Some(commands) => commands.iter().map(|command| command.as_bytes()).collect(),
+        None => command_slices(rel_path, stripped),
+    };
+    for command in commands {
+        let command = if is_yaml && matches!(command.first(), Some(b'"' | b'\'')) {
+            match serde_yaml::from_slice::<String>(command) {
+                Ok(command) => Cow::Owned(command.into_bytes()),
+                Err(error) => {
+                    eprintln!("Warning: cannot parse YAML command in {rel_path}: {error}");
+                    continue;
+                }
+            }
+        } else {
+            Cow::Borrowed(command)
+        };
+        let command = strip_comment_lines(&command);
+        let candidates = command_words(&command);
+        if candidates.first() == Some(&"rdbg") {
+            if let Some((_, target)) = std::str::from_utf8(&command)
+                .ok()
+                .and_then(|s| s.split_once(" -- "))
+            {
+                words.extend(
+                    command_words(target.as_bytes())
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+            }
+        }
+        words.extend(candidates.into_iter().map(str::to_owned));
+    }
+    words.into_iter().collect()
+}
+
 pub fn scan_scripts_for_gem_usage(
     _dir: &Path,
     gem_names: &[String],
     gem_index: &HashMap<String, std::path::PathBuf>,
     script_files: &[(String, Vec<u8>)],
 ) -> HashMap<String, HashSet<String>> {
-    // Build executable→gem name mapping from installed gemspecs (parallel)
-    let resolver = CommandResolver::new(gem_names, build_exe_to_gem_map(gem_names, gem_index));
-
-    let per_file_refs: Vec<(String, Vec<String>)> = script_files
+    let commands: Vec<_> = script_files
         .par_iter()
-        .filter_map(|(rel_path, content)| {
-            let mut gems = Vec::new();
-            let normalized = rel_path.replace('\\', "/");
-            let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
-            let is_mise = matches!(file_name, "mise.toml" | ".mise.toml");
-            let is_drone = matches!(normalized.as_str(), ".drone.yml" | ".drone.yaml");
-
-            // Parse TOML before stripping shell comments so multiline strings
-            // and escapes retain their TOML meaning.
-            let mise = is_mise.then(|| mise_commands(rel_path, content));
-            let stripped = if is_mise {
-                Cow::Borrowed(content.as_slice())
-            } else {
-                strip_comment_lines(content)
-            };
-            let stripped: &[u8] = stripped.as_ref();
-
-            // Structured configs must not credit invocations in metadata.
-            if !is_mise && !is_drone {
-                for cmd in scan_bundle_exec(stripped) {
-                    resolver.resolve(&cmd, &mut gems);
-                }
-                for cmd in scan_bin_refs(stripped) {
-                    resolver.resolve(&cmd, &mut gems);
-                }
-            }
-            // Only words in command position count: arguments such as
-            // `apt-get install -y git curl` must not credit `git`/`curl` gems.
-            let commands = match &mise {
-                Some(commands) => commands.iter().map(|command| command.as_bytes()).collect(),
-                None => command_slices(rel_path, stripped),
-            };
-            for command in commands {
-                let command = if is_drone && matches!(command.first(), Some(b'"' | b'\'')) {
-                    match serde_yaml::from_slice::<String>(command) {
-                        Ok(command) => Cow::Owned(command.into_bytes()),
-                        Err(error) => {
-                            eprintln!("Warning: cannot parse Drone command in {rel_path}: {error}");
-                            continue;
-                        }
-                    }
-                } else {
-                    Cow::Borrowed(command)
-                };
-                let command = strip_comment_lines(&command);
-                for word in command_words(&command) {
-                    resolver.resolve(word, &mut gems);
-                }
-            }
-
-            if gems.is_empty() {
-                None
-            } else {
-                Some((rel_path.clone(), gems))
-            }
-        })
+        .map(|(path, bytes)| (path.clone(), script_commands(path, bytes)))
         .collect();
+    resolve_commands(gem_names, gem_index, &commands)
+}
 
+pub fn resolve_commands(
+    gem_names: &[String],
+    gem_index: &HashMap<String, std::path::PathBuf>,
+    commands: &[(String, Vec<String>)],
+) -> HashMap<String, HashSet<String>> {
     let mut gem_refs: HashMap<String, HashSet<String>> = HashMap::new();
-    for (file, gems) in per_file_refs {
-        for gem_name in gems {
+    if commands.is_empty() {
+        return gem_refs;
+    }
+    let resolver = CommandResolver::new(gem_names, build_exe_to_gem_map(gem_names, gem_index));
+    let mut gems = Vec::new();
+    for (file, words) in commands {
+        for word in words {
+            resolver.resolve(word, &mut gems);
+        }
+        for gem_name in gems.drain(..) {
             gem_refs.entry(gem_name).or_default().insert(file.clone());
         }
     }
@@ -890,102 +816,20 @@ fn build_exe_to_gem_map(
 mod tests {
     use super::*;
 
-    // ── scan_bundle_exec ──
-
     #[test]
-    fn bundle_exec_basic() {
-        assert_eq!(scan_bundle_exec(b"bundle exec rspec"), vec!["rspec"]);
-    }
-
-    #[test]
-    fn bundle_exec_with_tabs() {
-        assert_eq!(scan_bundle_exec(b"bundle\texec\trubocop"), vec!["rubocop"]);
-    }
-
-    #[test]
-    fn bundle_exec_multiple() {
-        let input = b"bundle exec rspec\nbundle exec rubocop";
-        assert_eq!(scan_bundle_exec(input), vec!["rspec", "rubocop"]);
-    }
-
-    #[test]
-    fn bundle_exec_hyphenated_cmd() {
-        assert_eq!(scan_bundle_exec(b"bundle exec ruby-lsp"), vec!["ruby-lsp"]);
-    }
-
-    #[test]
-    fn bundle_exec_extra_spaces() {
-        assert_eq!(scan_bundle_exec(b"bundle   exec   rake"), vec!["rake"]);
-    }
-
-    #[test]
-    fn bundle_exec_no_exec() {
-        assert!(scan_bundle_exec(b"bundle install").is_empty());
-    }
-
-    #[test]
-    fn bundle_exec_no_whitespace() {
-        assert!(scan_bundle_exec(b"bundleexec rspec").is_empty());
-    }
-
-    #[test]
-    fn bundle_exec_no_cmd() {
-        assert!(scan_bundle_exec(b"bundle exec ").is_empty());
-    }
-
-    #[test]
-    fn bundle_exec_in_makefile_context() {
-        let input = b"test:\n\tbundle exec rspec spec/\n\nlint:\n\tbundle exec rubocop";
-        assert_eq!(scan_bundle_exec(input), vec!["rspec", "rubocop"]);
-    }
-
-    // ── scan_bin_refs ──
-
-    #[test]
-    fn bin_ref_basic() {
-        assert_eq!(scan_bin_refs(b"bin/rails"), vec!["rails"]);
-    }
-
-    #[test]
-    fn bin_ref_dotslash() {
-        assert_eq!(scan_bin_refs(b"./bin/rails"), vec!["rails"]);
-    }
-
-    #[test]
-    fn bin_ref_hyphenated() {
-        assert_eq!(scan_bin_refs(b"bin/ruby-lsp"), vec!["ruby-lsp"]);
-    }
-
-    #[test]
-    fn bin_ref_after_space() {
-        assert_eq!(scan_bin_refs(b"run bin/setup"), vec!["setup"]);
-    }
-
-    #[test]
-    fn bin_ref_multiple() {
-        let input = b"bin/rails server\n./bin/rake db:migrate";
-        assert_eq!(scan_bin_refs(input), vec!["rails", "rake"]);
-    }
-
-    #[test]
-    fn bin_ref_rejects_embedded() {
-        // "cabin/foo" should not match — 'n' is alphanumeric before "bin/"
-        assert!(scan_bin_refs(b"cabin/foo").is_empty());
-    }
-
-    #[test]
-    fn bin_ref_after_newline() {
-        assert_eq!(scan_bin_refs(b"\nbin/rspec"), vec!["rspec"]);
-    }
-
-    #[test]
-    fn bin_ref_at_start() {
-        assert_eq!(scan_bin_refs(b"bin/puma"), vec!["puma"]);
-    }
-
-    #[test]
-    fn bin_ref_no_command() {
-        assert!(scan_bin_refs(b"bin/").is_empty());
+    fn command_position_for_bundle_and_binstubs() {
+        let gems = ["rails", "ruby-lsp", "rubocop", "rake", "rspec"];
+        let results = scan(&[("Makefile", "test:\n\tbundle\texec\trubocop\n\tbundle   exec   rspec\n\tbin/rails && ./bin/rake\n\tbundle exec ruby-lsp\n")], &gems);
+        assert_eq!(results.len(), gems.len());
+        assert!(scan(&[("lint.sh", "echo bin/rake\nbundle install rspec\nbundleexec rails\nbundle execute ruby-lsp\nbundle exec \nbin/\n")], &gems).is_empty());
+        assert!(scan(
+            &[(
+                ".github/workflows/ci.yml",
+                "name: Run bundle exec rspec\nsteps:\n  - run: echo 'bin/rake'\n"
+            )],
+            &gems
+        )
+        .is_empty());
     }
 
     // ── is_script_file ──
@@ -1403,13 +1247,6 @@ mod tests {
         let results =
             scan_scripts_for_gem_usage(Path::new("."), &gem_names, &gem_index, &script_files);
         assert!(results.contains_key("webpacker"));
-    }
-
-    #[test]
-    fn scan_bundle_exec_no_whitespace_after_exec() {
-        // "bundle execute" should not match
-        let results = scan_bundle_exec(b"bundle execute rspec\n");
-        assert!(results.is_empty());
     }
 
     // ── inline comment stripping (fix #1) ──

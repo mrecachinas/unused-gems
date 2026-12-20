@@ -7,7 +7,7 @@ use once_cell::sync::Lazy;
 use regex::bytes::Regex as BytesRegex;
 use regex::Regex;
 
-use crate::types::{FileResult, GemEntry, GemSource, ScanResults};
+use crate::types::{FileResult, GemEntry, GemSource, RailsFact, ScanResults};
 
 // YAML-specific regexes (rarely hit, not worth hand-rolling).
 // Use bytes-mode regex to avoid String::from_utf8_lossy allocations.
@@ -337,9 +337,14 @@ fn set_mask(mask: &mut [u8], start: usize, end: usize, value: bool) {
 
 type PercentEndCache = HashMap<(usize, bool), Option<usize>>;
 type InterpolationEndCache = HashMap<usize, Option<usize>>;
-/// (heredoc delimiter, search end) → earliest body start known to have no
-/// terminator line before the search end.
-type HeredocMissCache = HashMap<(Vec<u8>, usize), usize>;
+/// Candidate terminator lines, indexed once even for distinct `<<ItemN` shifts.
+type HeredocLines = HashMap<Vec<u8>, Terminators>;
+
+#[derive(Default)]
+struct Terminators {
+    plain: Vec<usize>,
+    any_indent: Vec<usize>,
+}
 
 #[cfg(test)]
 type LexicalScanSteps = usize;
@@ -352,7 +357,8 @@ type LexicalScanSteps = ();
 struct LexCache {
     percent_ends: PercentEndCache,
     interpolation_ends: InterpolationEndCache,
-    heredoc_misses: HeredocMissCache,
+    heredoc_lines: Option<HeredocLines>,
+    heredoc_openers: Option<HashSet<usize>>,
     steps: LexicalScanSteps,
 }
 
@@ -1244,14 +1250,46 @@ struct Heredoc {
     interpolated: bool,
 }
 
-/// Parse a heredoc opener at `abs` (pointing at `<<`). `body_start` overrides
-/// where the body begins, for the second of several heredocs opened on one
-/// line (`foo(<<~A, <<~B)`).
+// A command argument and an append to a local variable can have identical
+// spelling. Consult Prism only if we also found a possible terminator.
+fn heredoc_openers(bytes: &[u8]) -> HashSet<usize> {
+    use ruby_prism::Visit;
+    #[derive(Default)]
+    struct Openers(HashSet<usize>);
+    impl Visit<'_> for Openers {
+        fn visit_string_node(&mut self, node: &ruby_prism::StringNode<'_>) {
+            if let Some(loc) = node
+                .opening_loc()
+                .filter(|l| l.as_slice().starts_with(b"<<"))
+            {
+                self.0.insert(loc.start_offset());
+            }
+        }
+        fn visit_interpolated_string_node(
+            &mut self,
+            node: &ruby_prism::InterpolatedStringNode<'_>,
+        ) {
+            if let Some(loc) = node
+                .opening_loc()
+                .filter(|l| l.as_slice().starts_with(b"<<"))
+            {
+                self.0.insert(loc.start_offset());
+            }
+            ruby_prism::visit_interpolated_string_node(self, node);
+        }
+    }
+    let parsed = ruby_prism::parse(bytes);
+    let mut visitor = Openers::default();
+    visitor.visit(&parsed.node());
+    visitor.0
+}
+
+/// `body_start` advances for multiple heredocs on one line (`foo(<<~A, <<~B)`).
 fn parse_heredoc(
     bytes: &[u8],
     abs: usize,
     end: usize,
-    body_start: Option<usize>,
+    body_start: usize,
     cache: &mut LexCache,
 ) -> Option<Heredoc> {
     if abs > 0
@@ -1263,7 +1301,8 @@ fn parse_heredoc(
         return None;
     }
     let mut i = abs + 2;
-    if i < end && matches!(bytes[i], b'~' | b'-') {
+    let indented = i < end && matches!(bytes[i], b'~' | b'-');
+    if indented {
         i += 1;
     }
     let quote = if i < end && matches!(bytes[i], b'\'' | b'"') {
@@ -1285,54 +1324,58 @@ fn parse_heredoc(
         if bytes.get(i) != Some(&quote) {
             return None;
         }
-        i += 1;
     }
-    let line_end = memchr::memchr(b'\n', &bytes[i..end]).map(|n| i + n)?;
-    let body_start = body_start.unwrap_or(line_end + 1);
     let delim = &bytes[delim_start..delim_end];
-    // Terminator lines found at or after P are also found from any later
-    // start, so a failed search from P rules out every later body start.
-    let miss_key = (delim.to_vec(), end);
-    if cache
-        .heredoc_misses
-        .get(&miss_key)
-        .is_some_and(|&no_terminator_from| body_start >= no_terminator_from)
+    let lines = cache.heredoc_lines.get_or_insert_with(|| {
+        let mut lines = HeredocLines::new();
+        let mut start = 0;
+        for line in bytes.split(|&b| b == b'\n') {
+            count_lexical_scan_step(&mut cache.steps);
+            let text = line.strip_suffix(b"\r").unwrap_or(line);
+            let word = &text[text
+                .iter()
+                .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                .count()..];
+            if !word.is_empty() && word.iter().copied().all(is_word_char) {
+                let ends = lines.entry(word.to_vec()).or_default();
+                if text == word {
+                    ends.plain.push(start + text.len());
+                }
+                ends.any_indent.push(start + text.len());
+            }
+            start += line.len() + 1;
+        }
+        lines
+    });
+    let candidates = lines.get(delim)?;
+    let ends = if indented {
+        &candidates.any_indent
+    } else {
+        &candidates.plain
+    };
+    let body_end = *ends.get(ends.partition_point(|&offset| offset < body_start))?;
+    if body_end > end {
+        return None;
+    }
+    if !indented
+        && quote.is_none()
+        && bytes[..abs]
+            .trim_ascii_end()
+            .last()
+            .is_some_and(|&b| is_word_char(b))
+        && !cache
+            .heredoc_openers
+            .get_or_insert_with(|| heredoc_openers(bytes))
+            .contains(&abs)
     {
         return None;
     }
-    let mut line_start = body_start;
-    while line_start < end {
-        count_lexical_scan_step(&mut cache.steps);
-        let eol = memchr::memchr(b'\n', &bytes[line_start..end])
-            .map(|n| line_start + n)
-            .unwrap_or(end);
-        let content_end = if eol > line_start && bytes[eol - 1] == b'\r' {
-            eol - 1
-        } else {
-            eol
-        };
-        let mut content = line_start;
-        while content < content_end && matches!(bytes[content], b' ' | b'\t') {
-            content += 1;
-        }
-        if content + delim.len() == content_end && &bytes[content..content_end] == delim {
-            return Some(Heredoc {
-                delim_end,
-                body_start,
-                body_end: content_end,
-                interpolated: quote != Some(b'\''),
-            });
-        }
-        line_start = if eol < end { eol + 1 } else { eol };
-    }
-    cache
-        .heredoc_misses
-        .entry(miss_key)
-        .and_modify(|no_terminator_from| {
-            *no_terminator_from = (*no_terminator_from).min(body_start)
-        })
-        .or_insert(body_start);
-    None
+    Some(Heredoc {
+        delim_end,
+        body_start,
+        body_end,
+        interpolated: quote != Some(b'\''),
+    })
 }
 
 fn mask_ruby_range(bytes: &[u8], mask: &mut [u8], start: usize, end: usize) {
@@ -1348,6 +1391,7 @@ fn mask_ruby_range_cached(
 ) {
     // (opener line end, where the next heredoc body on that line starts)
     let mut pending_heredoc_body: Option<(usize, usize)> = None;
+    let mut opener_end = 0;
     let mut i = start;
     while i < end {
         // Heredoc bodies were already lexed (with their interpolations) when
@@ -1539,12 +1583,17 @@ fn mask_ruby_range_cached(
                 }
             }
             b'<' if i + 1 < end && bytes[i + 1] == b'<' => {
-                let line_end = memchr::memchr(b'\n', &bytes[i..end])
-                    .map(|n| i + n)
-                    .unwrap_or(end);
-                let body_start = pending_heredoc_body
-                    .filter(|&(opener_line_end, _)| opener_line_end == line_end)
-                    .map(|(_, next_body)| next_body);
+                if i >= opener_end {
+                    opener_end = memchr::memchr(b'\n', &bytes[i..end])
+                        .map(|n| i + n)
+                        .unwrap_or(end);
+                }
+                if opener_end == end {
+                    i += 2;
+                    continue;
+                }
+                let body_start =
+                    pending_heredoc_body.map_or(opener_end + 1, |(_, next_body)| next_body);
                 if let Some(heredoc) = parse_heredoc(bytes, i, end, body_start, cache) {
                     set_mask(mask, i + 2, heredoc.delim_end, true);
                     set_mask(mask, heredoc.body_start, heredoc.body_end, true);
@@ -1560,7 +1609,7 @@ fn mask_ruby_range_cached(
                     let next_body = memchr::memchr(b'\n', &bytes[heredoc.body_end..end])
                         .map(|n| heredoc.body_end + n + 1)
                         .unwrap_or(end);
-                    pending_heredoc_body = Some((line_end, next_body));
+                    pending_heredoc_body = Some((opener_end, next_body));
                 }
                 i += 2;
             }
@@ -2057,7 +2106,10 @@ fn scan_requires_filtered(bytes: &[u8], mask: &[u8], results: &mut Vec<String>) 
             pos = abs + 1;
             continue;
         }
-        if abs > 0 && is_word_char(bytes[abs - 1]) {
+        if abs > 0
+            && (is_word_char(bytes[abs - 1])
+                || (bytes[abs - 1] == b'.' && !bytes[..abs].ends_with(b"Kernel.")))
+        {
             pos = abs + 1;
             continue;
         }
@@ -2076,7 +2128,7 @@ fn scan_requires_filtered(bytes: &[u8], mask: &[u8], results: &mut Vec<String>) 
         i = skip_whitespace(bytes, i);
         if let Some((s, _end)) = extract_quoted(bytes, i) {
             if let Ok(name) = std::str::from_utf8(s) {
-                results.push(name.to_string());
+                results.push(name.strip_suffix(".rb").unwrap_or(name).to_string());
             }
         }
         pos = abs + 1;
@@ -2127,7 +2179,7 @@ fn scan_autoloads_filtered(bytes: &[u8], mask: &[u8], results: &mut Vec<String>)
         i = skip_whitespace(bytes, i);
         if let Some((s, _end)) = extract_quoted(bytes, i) {
             if let Ok(name) = std::str::from_utf8(s) {
-                results.push(name.to_string());
+                results.push(name.strip_suffix(".rb").unwrap_or(name).to_string());
             }
         }
         pos = abs + 1;
@@ -2349,7 +2401,9 @@ fn scan_bundler_require_filtered(
             continue;
         }
         let after = abs + 15;
-        if after < bytes.len() && is_word_char(bytes[after]) {
+        if (abs > 0 && is_word_char(bytes[abs - 1]))
+            || (after < bytes.len() && is_word_char(bytes[after]))
+        {
             pos = abs + 1;
             continue;
         }
@@ -2431,6 +2485,7 @@ fn apply_bundler_require_args(
         if arg.is_empty() {
             continue;
         }
+        let had_args = has_args;
         has_args = true;
         let value = arg.strip_prefix('*').map(str::trim_start).unwrap_or(arg);
         if value.starts_with("Rails.groups") {
@@ -2438,6 +2493,30 @@ fn apply_bundler_require_args(
             *bundler_require_all = true;
         } else if value == "Rails.env" {
             *bundler_require_all = true;
+        } else if arg.starts_with('*') && (value.starts_with('[') || value.starts_with('%')) {
+            let parsed = ruby_prism::parse(value.as_bytes());
+            if let Some(array) = parsed
+                .node()
+                .as_program_node()
+                .and_then(|p| p.statements().body().iter().next())
+                .and_then(|n| n.as_array_node())
+            {
+                if array.elements().is_empty() {
+                    has_args = had_args;
+                }
+                for item in array.elements().iter() {
+                    if let Some(name) = item
+                        .as_symbol_node()
+                        .map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+                        .or_else(|| {
+                            item.as_string_node()
+                                .map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+                        })
+                    {
+                        explicit.push(name);
+                    }
+                }
+            }
         } else if arg.starts_with('*') {
             explicit.push("default".to_string());
             if let Some(var) = splat_var_name(arg) {
@@ -2849,6 +2928,7 @@ fn collect_storage_config_services(bytes: &[u8], mask: &[u8], services: &mut Vec
     for start in memmem::find_iter(bytes, b"config") {
         if is_skipped(mask, start)
             || (start > 0
+                && !bytes[..start].ends_with(b"Rails.application.")
                 && (is_word_char(bytes[start - 1])
                     || matches!(bytes[start - 1], b'.' | b':' | b'@' | b'$')))
         {
@@ -2910,7 +2990,7 @@ fn skip_whitespace_inline(bytes: &[u8], mut i: usize) -> usize {
 /// Type alias for cache update entries collected during the walk
 pub type CacheUpdate = crate::cache::CacheUpdate;
 
-type ScriptFileList = Vec<(String, Vec<u8>)>;
+type ScriptFileList = Vec<(String, Vec<String>)>;
 type ModuleMap = Vec<HashMap<String, HashSet<Arc<str>>>>;
 
 /// Default walker thread count. Conservative cap of 4 chosen because raising
@@ -2998,7 +3078,7 @@ pub fn scan_source_tree_with_path_gems(
         explicit_skip_dirs.iter().map(|s| s.to_string()).collect();
     // Entries with a path separator (`app/legacy`) match the directory's path
     // relative to the scan root rather than its name.
-    let path_skips: Vec<std::path::PathBuf> = skip_dirs
+    let mut path_skips: Vec<std::path::PathBuf> = skip_dirs
         .iter()
         .chain(explicit_skip_dirs)
         .filter(|skip| skip.contains('/') || skip.contains('\\'))
@@ -3008,9 +3088,21 @@ pub fn scan_source_tree_with_path_gems(
             std::path::PathBuf::from(skip)
         })
         .collect();
+    if let Some(bundle) = crate::introspect::configured_bundle_path(dir) {
+        let path = dir.join(bundle);
+        let resolved = path.canonicalize().ok();
+        for bundle in std::iter::once(&path).chain(resolved.iter()) {
+            if let Ok(rel) = bundle.strip_prefix(dir) {
+                for sub in ["ruby", "gems", "bundler/gems", "specifications"] {
+                    path_skips.push(rel.join(sub));
+                }
+            }
+        }
+    }
     let walk_root = dir.to_path_buf();
     let dir_str = dir.to_string_lossy().to_string();
     let use_cache = cache.is_enabled();
+    cache.begin_walk();
 
     let walker_threads = threads
         .map(|n| n.max(1))
@@ -3062,7 +3154,9 @@ pub fn scan_source_tree_with_path_gems(
     // Fuse walk + read + scan: each walker thread reads and scans files inline
     // Also collects script files for later gem-name matching (single walk)
     let results = Arc::new(Mutex::new(Vec::<FileResult>::new()));
-    let script_files = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let script_files = Arc::new(Mutex::new(ScriptFileList::new()));
+    let config_files = Mutex::new(HashMap::new());
+    let configs = &config_files;
     let thread_modules = Arc::new(Mutex::new(ModuleMap::new()));
     // Cache updates collected per-thread, merged after walk
     let cache_updates = Arc::new(Mutex::new(Vec::<CacheUpdate>::new()));
@@ -3084,7 +3178,7 @@ pub fn scan_source_tree_with_path_gems(
         let dir_ref = Arc::clone(&dir_str_shared);
         struct FlushBuf {
             buf: Vec<FileResult>,
-            script_buf: Vec<(String, Vec<u8>)>,
+            script_buf: ScriptFileList,
             cache_buf: Vec<CacheUpdate>,
             shared: Arc<Mutex<Vec<FileResult>>>,
             scripts: Arc<Mutex<ScriptFileList>>,
@@ -3127,140 +3221,184 @@ pub fn scan_source_tree_with_path_gems(
             cache_puts: Arc::clone(&cache_puts),
             local_modules: HashMap::new(),
         };
+        let mut parent_owners = HashMap::<std::path::PathBuf, Vec<String>>::new();
         Box::new(move |result| {
-            if let Ok(entry) = result {
-                if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                    let path = entry.path();
-                    let path_str = path.to_string_lossy().to_string();
-                    let rel_path_cow = path
-                        .strip_prefix(dir_ref.as_str())
-                        .unwrap_or(path)
-                        .to_string_lossy();
-                    let file_name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy())
-                        .unwrap_or_default();
+            match result {
+                Err(err) => eprintln!("Warning: cannot walk source tree: {err}"),
+                Ok(entry) => {
+                    if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                        let path = entry.path();
+                        let path_str = path.to_string_lossy().to_string();
+                        let rel_path_cow = path
+                            .strip_prefix(dir_ref.as_str())
+                            .unwrap_or(path)
+                            .to_string_lossy();
+                        let file_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default();
 
-                    let is_source = is_scannable(&path_str, path);
-                    let is_script = crate::scripts::is_script_file(&rel_path_cow, &file_name);
-                    let owners = if (is_source || is_script) && !path_gems.is_empty() {
-                        match std::fs::canonicalize(path) {
-                            Ok(source_path) => path_gems
-                                .iter()
-                                .filter(|(_, root)| source_path.starts_with(root))
-                                .map(|(name, _)| name.clone())
-                                .collect(),
-                            Err(err) => {
-                                eprintln!(
-                                    "Warning: cannot resolve file ownership for {}: {}",
-                                    path.display(),
-                                    err
-                                );
-                                Vec::new()
-                            }
-                        }
-                    } else {
-                        Vec::new()
-                    };
-
-                    // Check if it's a scannable source file
-                    if is_source {
-                        // Use metadata from DirEntry (avoids redundant stat syscall)
-                        let metadata = entry.metadata().ok();
-                        let cache_timestamp = metadata
-                            .as_ref()
-                            .map(crate::cache::cache_timestamp)
-                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        // Fix #9: take() consumes the entry on a validated hit and we
-                        // immediately reinsert it back into the cache map (without marking
-                        // it dirty). This avoids cloning the entry's Vec<String> fields on
-                        // the hot path while preserving the "no spurious updates" contract.
-                        let cache_hit = if use_cache {
-                            if let Some(ref md) = metadata {
-                                cache_shared.take(&rel_path_cow, cache_timestamp, md.len(), path)
+                        let is_source = is_scannable(&path_str, path);
+                        let is_script = crate::scripts::is_script_file(&rel_path_cow, &file_name);
+                        let owners = if (is_source || is_script) && !path_gems.is_empty() {
+                            let parent = path.parent().unwrap_or(path);
+                            let resolve = |path: &Path| match std::fs::canonicalize(path) {
+                                Ok(source_path) => path_gems
+                                    .iter()
+                                    .filter(|(_, root)| source_path.starts_with(root))
+                                    .map(|(name, _)| name.clone())
+                                    .collect(),
+                                Err(err) => {
+                                    eprintln!(
+                                        "Warning: cannot resolve file ownership for {}: {}",
+                                        path.display(),
+                                        err
+                                    );
+                                    Vec::new()
+                                }
+                            };
+                            if entry.path_is_symlink() {
+                                resolve(path)
+                            } else if let Some(names) = parent_owners.get(parent) {
+                                names.clone()
                             } else {
-                                None
+                                let names = resolve(parent);
+                                parent_owners.insert(parent.to_owned(), names.clone());
+                                names
                             }
                         } else {
-                            None
+                            Vec::new()
                         };
 
-                        if let Some(entry) = cache_hit {
-                            // Cache hit: reconstruct FileResult + modules without rescanning.
-                            let rel: Arc<str> = Arc::from(rel_path_cow.as_ref());
-                            for m in &entry.modules {
-                                if let Some(files) = flush_buf.local_modules.get_mut(m.as_str()) {
-                                    files.insert(Arc::clone(&rel));
-                                } else {
-                                    flush_buf
-                                        .local_modules
-                                        .insert(m.clone(), HashSet::from([Arc::clone(&rel)]));
+                        let is_config = matches!(
+                            file_name.as_ref(),
+                            "database.yml"
+                                | "database.yml.erb"
+                                | "cable.yml"
+                                | "cable.yml.erb"
+                                | "storage.yml"
+                                | "storage.yml.erb"
+                        ) && Path::new(rel_path_cow.as_ref()).parent()
+                            == Some(Path::new("config"));
+                        let mut shared_bytes = None;
+                        if is_script || is_config || (cfg!(not(unix)) && is_source && use_cache) {
+                            if let Some(content) = read_source(path) {
+                                if is_config {
+                                    configs.lock().unwrap().insert(
+                                        rel_path_cow.replace('\\', "/"),
+                                        String::from_utf8_lossy(&content).into_owned(),
+                                    );
                                 }
-                            }
-                            // Build FileResult by cloning small Vec<String>s; reinsert
-                            // owned entry back into cache so durability is preserved.
-                            let file_result = FileResult {
-                                rel_path: rel.to_string(),
-                                owners: owners.clone(),
-                                requires: entry.requires.clone(),
-                                modules: Vec::new(),
-                                bundler_groups: entry.bundler_groups.clone(),
-                                bundler_require_all: entry.bundler_require_all,
-                                storage_services: entry.storage_services.clone(),
-                            };
-                            cache_shared.reinsert(rel.to_string(), entry);
-                            flush_buf.buf.push(file_result);
-                        } else {
-                            // Cache miss: scan file
-
-                            if let Some(mut file_result) = scan_file_with(
-                                &path_str,
-                                &dir_ref,
-                                &mut flush_buf.local_modules,
-                                use_cache,
-                            ) {
-                                file_result.owners = owners.clone();
-                                // The file's own unique module list doubles as its
-                                // cache entry (no scan of the thread-wide map).
-                                let file_modules = std::mem::take(&mut file_result.modules);
-                                if use_cache {
-                                    if let Some(ref md) = metadata {
-                                        flush_buf.cache_buf.push(CacheUpdate {
-                                            rel_path: file_result.rel_path.clone(),
-                                            mtime: cache_timestamp,
-                                            size: md.len(),
-                                            requires: file_result.requires.clone(),
-                                            modules: file_modules,
-                                            bundler_groups: file_result.bundler_groups.clone(),
-                                            bundler_require_all: file_result.bundler_require_all,
-                                            storage_services: file_result.storage_services.clone(),
-                                        });
+                                if is_script {
+                                    let commands =
+                                        crate::scripts::script_commands(&rel_path_cow, &content);
+                                    if !commands.is_empty() {
+                                        flush_buf
+                                            .script_buf
+                                            .push((rel_path_cow.to_string(), commands));
                                     }
                                 }
-                                flush_buf.buf.push(file_result);
+                                shared_bytes = Some(content);
+                            } else {
+                                return ignore::WalkState::Continue;
                             }
                         }
-                        if flush_buf.buf.len() >= 256 {
-                            shared.lock().unwrap().append(&mut flush_buf.buf);
-                        }
-                    }
+                        if is_source {
+                            let metadata = use_cache.then(|| entry.metadata().ok()).flatten();
+                            let cache_timestamp = metadata
+                                .as_ref()
+                                .map(crate::cache::cache_timestamp)
+                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                            #[cfg(not(unix))]
+                            let fingerprint = shared_bytes
+                                .as_deref()
+                                .map(crate::cache::content_fingerprint);
+                            let cache_hit = metadata.as_ref().and_then(|md| {
+                                cache_shared.lookup(
+                                    &rel_path_cow,
+                                    cache_timestamp,
+                                    md.len(),
+                                    #[cfg(not(unix))]
+                                    fingerprint?,
+                                )
+                            });
 
-                    // Check if it's a script file (can be both — e.g. bin/setup is scannable + script)
-                    if is_script {
-                        if !is_source && !owners.is_empty() {
+                            if let Some(entry) = cache_hit {
+                                // Cache hit: reconstruct FileResult + modules without rescanning.
+                                let rel: Arc<str> = Arc::from(rel_path_cow.as_ref());
+                                for m in &entry.modules {
+                                    if let Some(files) = flush_buf.local_modules.get_mut(m.as_str())
+                                    {
+                                        files.insert(Arc::clone(&rel));
+                                    } else {
+                                        flush_buf
+                                            .local_modules
+                                            .insert(m.clone(), HashSet::from([Arc::clone(&rel)]));
+                                    }
+                                }
+                                let file_result = FileResult {
+                                    rel_path: rel.to_string(),
+                                    owners,
+                                    requires: entry.requires.clone(),
+                                    modules: Vec::new(),
+                                    bundler_groups: entry.bundler_groups.clone(),
+                                    bundler_require_all: entry.bundler_require_all,
+                                    storage_services: entry.storage_services.clone(),
+                                    rails: entry.rails.clone(),
+                                };
+                                flush_buf.buf.push(file_result);
+                            } else {
+                                // Cache miss: scan file
+
+                                let Some(content) = shared_bytes.or_else(|| read_source(path))
+                                else {
+                                    return ignore::WalkState::Continue;
+                                };
+                                if let Some(mut file_result) = scan_file_bytes_with(
+                                    &path_str,
+                                    &dir_ref,
+                                    &content,
+                                    &mut flush_buf.local_modules,
+                                    use_cache,
+                                ) {
+                                    file_result.owners = owners;
+                                    // The file's own unique module list doubles as its
+                                    // cache entry (no scan of the thread-wide map).
+                                    let file_modules = std::mem::take(&mut file_result.modules);
+                                    if use_cache {
+                                        if let Some(ref md) = metadata {
+                                            flush_buf.cache_buf.push(CacheUpdate {
+                                                #[cfg(not(unix))]
+                                                content_fingerprint: fingerprint.expect(
+                                                    "cached files are read before validation",
+                                                ),
+                                                rel_path: file_result.rel_path.clone(),
+                                                mtime: cache_timestamp,
+                                                size: md.len(),
+                                                requires: file_result.requires.clone(),
+                                                modules: file_modules,
+                                                bundler_groups: file_result.bundler_groups.clone(),
+                                                bundler_require_all: file_result
+                                                    .bundler_require_all,
+                                                storage_services: file_result
+                                                    .storage_services
+                                                    .clone(),
+                                                rails: file_result.rails.clone(),
+                                            });
+                                        }
+                                    }
+                                    flush_buf.buf.push(file_result);
+                                }
+                            }
+                            if flush_buf.buf.len() >= 256 {
+                                shared.lock().unwrap().append(&mut flush_buf.buf);
+                            }
+                        } else if is_script && !owners.is_empty() {
                             flush_buf.buf.push(FileResult {
                                 rel_path: rel_path_cow.to_string(),
                                 owners,
                                 ..FileResult::default()
                             });
-                        }
-                        if let Ok(content) = std::fs::read(path) {
-                            flush_buf
-                                .script_buf
-                                .push((rel_path_cow.to_string(), content));
-                            if flush_buf.script_buf.len() >= 128 {
-                                scripts.lock().unwrap().append(&mut flush_buf.script_buf);
-                            }
                         }
                     }
                 }
@@ -3279,39 +3417,42 @@ pub fn scan_source_tree_with_path_gems(
         .unwrap_or_default();
 
     let mut requires: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut modules: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+    let mut rails = Vec::new();
     let mut bundler_groups: HashSet<String> = HashSet::new();
     let mut bundler_require_all = false;
     let mut storage_services: HashSet<String> = HashSet::new();
     let mut file_owners = HashMap::new();
 
     for r in all_results {
-        if !r.owners.is_empty() {
+        let local = !r.owners.is_empty();
+        if local {
             file_owners.insert(r.rel_path.clone(), r.owners);
         }
+        rails.extend(r.rails.into_iter().map(|fact| (r.rel_path.clone(), fact)));
         storage_services.extend(r.storage_services);
-        for req in &r.requires {
-            requires
-                .entry(req.clone())
-                .or_default()
-                .insert(r.rel_path.clone());
+        for req in r.requires {
+            requires.entry(req).or_default().insert(r.rel_path.clone());
         }
-        for g in &r.bundler_groups {
-            bundler_groups.insert(g.clone());
-        }
-        if r.bundler_require_all {
-            bundler_require_all = true;
+        // A local gem's own Bundler setup is not the host's boot sequence.
+        if !local {
+            bundler_groups.extend(r.bundler_groups);
+            bundler_require_all |= r.bundler_require_all;
         }
     }
 
+    rails.sort_by(|a, b| a.0.cmp(&b.0));
     // Merge per-thread module maps (each module name allocated once per thread, not per file).
-    // Convert interned Arc<str> rel_paths back to String for the public API.
     for thread_map in all_thread_modules {
         for (module_name, files) in thread_map {
-            modules
-                .entry(module_name)
-                .or_default()
-                .extend(files.into_iter().map(|p| p.to_string()));
+            match modules.entry(module_name) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(files);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    slot.get_mut().extend(files)
+                }
+            }
         }
     }
 
@@ -3336,6 +3477,8 @@ pub fn scan_source_tree_with_path_gems(
             bundler_groups,
             bundler_require_all,
             script_files: all_script_files,
+            config_files: config_files.into_inner().unwrap(),
+            rails,
             storage_services,
         },
         all_cache_updates,
@@ -3411,12 +3554,11 @@ fn is_scannable(_path: &str, full_path: &Path) -> bool {
         // files, so no extra stat is needed; names that are never executable
         // Ruby scripts are rejected before opening the file.
         if full_path.extension().is_none() && may_be_ruby_script_name(name_bytes) {
-            if let Ok(mut f) = std::fs::File::open(full_path) {
-                use std::io::Read;
-                let mut buf = [0u8; 64];
-                if let Ok(n) = f.read(&mut buf) {
-                    return has_ruby_shebang(&buf[..n]);
-                }
+            use std::io::Read;
+            let mut buf = [0u8; 64];
+            match std::fs::File::open(full_path).and_then(|mut file| file.read(&mut buf)) {
+                Ok(n) => return has_ruby_shebang(&buf[..n]),
+                Err(err) => eprintln!("Warning: cannot read {}: {err}", full_path.display()),
             }
         }
     }
@@ -3473,8 +3615,15 @@ fn scan_file(
     scan_file_with(path, dir, thread_modules, true)
 }
 
-/// `keep_module_list` fills `FileResult::modules` with the file's unique
-/// constant names (needed only when the result is written to the cache).
+fn read_source(path: &Path) -> Option<Vec<u8>> {
+    std::fs::read(path)
+        .inspect_err(|err| {
+            eprintln!("Warning: cannot read {}: {err}", path.display());
+        })
+        .ok()
+}
+
+#[cfg(test)]
 fn scan_file_with(
     path: &str,
     dir: &str,
@@ -3482,7 +3631,7 @@ fn scan_file_with(
     keep_module_list: bool,
 ) -> Option<FileResult> {
     // Plain read() is faster than mmap for single sequential reads (no VMA/TLB overhead)
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_source(Path::new(path))?;
     scan_file_bytes_with(path, dir, &bytes, thread_modules, keep_module_list)
 }
 
@@ -3553,6 +3702,7 @@ fn scan_file_bytes_with(
     let mut bundler_groups = Vec::new();
     let mut bundler_require_all = false;
     let mut storage_services = Vec::new();
+    let mut rails = Vec::new();
 
     if is_ruby && ATTACHED_FINDER.find(bytes).is_some() {
         collect_attachment_services(bytes, &mask, &mut storage_services);
@@ -3564,6 +3714,21 @@ fn scan_file_bytes_with(
                 && rel.extension().is_some_and(|ext| ext == "rb")))
     {
         collect_storage_config_services(bytes, &mask, &mut storage_services);
+        static CACHE_RE: Lazy<BytesRegex> = Lazy::new(|| {
+            BytesRegex::new(
+                r"(?m)^[ \t]*((?:Rails\.application\.)?config\.cache_store)\s*=\s*:(\w+)",
+            )
+            .unwrap()
+        });
+        for cap in CACHE_RE.captures_iter(bytes) {
+            if !is_skipped(&mask, cap.get(1).unwrap().start())
+                && !is_skipped(&mask, cap.get(2).unwrap().start())
+            {
+                rails.push(RailsFact::CacheStore(
+                    String::from_utf8_lossy(&cap[2]).into_owned(),
+                ));
+            }
+        }
     }
 
     if has_ruby_scan_tokens {
@@ -3581,6 +3746,28 @@ fn scan_file_bytes_with(
         let mut names = FileModuleSet::default();
         collect_module_names(bytes, &mask, &mut names);
         collect_middleware_refs(bytes, &mask, &mut names);
+        if (memmem::find(bytes, b"driven_by").is_some()
+            || memmem::find(bytes, b"_driver").is_some())
+            && (names.contains(b"ActionDispatch::SystemTestCase".as_slice())
+                || names
+                    .iter()
+                    .any(|n| *n == b"Capybara" || n.starts_with(b"Capybara::")))
+        {
+            static DRIVER_RE: Lazy<BytesRegex> = Lazy::new(|| {
+                BytesRegex::new(concat!(
+                    r"(?m)^[ \t]*(driven_by[ \t(]+|",
+                    r"Capybara\.(?:default|javascript)_driver[ \t]*=[ \t]*):(\w+)"
+                ))
+                .unwrap()
+            });
+            for cap in DRIVER_RE.captures_iter(bytes) {
+                if !is_skipped(&mask, cap.get(1).unwrap().start()) {
+                    rails.push(RailsFact::Driver(
+                        String::from_utf8_lossy(&cap[2]).into_owned(),
+                    ));
+                }
+            }
+        }
         file_modules = merge_file_modules(names, thread_modules, &rel_path_arc, keep_module_list);
     }
 
@@ -3634,6 +3821,7 @@ fn scan_file_bytes_with(
         bundler_groups,
         bundler_require_all,
         storage_services,
+        rails,
     })
 }
 
@@ -4251,7 +4439,10 @@ AfterPercentLiterals.call
     #[test]
     fn unterminated_heredoc_openers_scan_linearly() {
         fn steps_for(lines: usize) -> usize {
-            let mut input = b"items <<item\n".repeat(lines);
+            let mut input = b"items = []\n".to_vec();
+            for i in 0..lines {
+                input.extend_from_slice(format!("items <<Item{i}\nitems <<item\n").as_bytes());
+            }
             input.extend_from_slice(b"require 'after_shovels'\n");
             let (mask, steps) = build_ruby_skip_mask_with_lexical_steps(&input);
             let mut requires = Vec::new();

@@ -241,17 +241,39 @@ fn bundler_explicit_groups_match_regex() {
 }
 
 #[test]
+fn group_literals_are_not_direct_requires() {
+    let result = scan(
+        "Bundler.require('widget', *[:test, \"ci\"], *%i[assets])\nKernel.require 'real.rb'\n",
+    );
+    assert_eq!(sorted(result.requires.into_keys()), ["real"]);
+    assert_eq!(
+        sorted(result.bundler_groups),
+        ["assets", "ci", "test", "widget"]
+    );
+    assert_eq!(
+        sorted(scan("Bundler.require(*[])").bundler_groups),
+        ["default"]
+    );
+}
+
+#[test]
+fn append_and_plain_heredoc_terminators_follow_ruby() {
+    let source = "items = []\nitems <<Item\nrequire 'real'\nItem\nprint <<EOS\n  EOS\n  require 'hidden'\nEOS\n";
+    assert_eq!(sorted(scan(source).requires.into_keys()), ["real"]);
+}
+
+#[test]
 fn bundler_no_args_means_default_not_all_groups() {
     for input in [
         "Bundler.require",
         "Bundler.require()",
         "Bundler.require # load all",
-        "xBundler.require",
     ] {
         let result = scan(input);
         assert_eq!(sorted(result.bundler_groups), ["default"], "{input:?}");
         assert!(!result.bundler_require_all, "{input:?}");
     }
+    assert!(scan("xBundler.require").bundler_groups.is_empty());
     let result = scan("Bundler.require(:default, Rails.env)");
     assert_eq!(sorted(result.bundler_groups), ["default"]);
     assert!(result.bundler_require_all);

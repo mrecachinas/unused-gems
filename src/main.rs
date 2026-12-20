@@ -15,6 +15,54 @@ use unused_gems::{
 /// Exit codes: 0 = no unused gems, 1 = unused gems found, 2 = fatal error.
 const EXIT_ERROR: i32 = 2;
 
+struct BundleIndex {
+    names: Vec<String>,
+    installed: HashMap<String, PathBuf>,
+    vendor: HashMap<String, PathBuf>,
+}
+
+impl BundleIndex {
+    fn declares(&self, gem: &types::GemEntry) -> bool {
+        self.names.binary_search(&gem.name).is_ok()
+    }
+
+    fn build(
+        dir: &Path,
+        gem_paths: &[PathBuf],
+        manifests: &[Vec<types::GemEntry>],
+        locks: &[(PathBuf, lockfile::Lockfile)],
+        platform: Option<&str>,
+    ) -> (Vec<BundleIndex>, Vec<String>) {
+        let (registry, cached) = rayon::join(
+            || introspect::installed_candidates(gem_paths),
+            || introspect::vendor_candidates(dir),
+        );
+        let indexes = manifests.par_iter().zip(locks).map(|(manifest, (path, lock))| {
+            let mut names: Vec<_> = manifest.iter().map(|gem| gem.name.clone()).collect();
+            names.sort();
+            let mut installed = registry.select_declared(&names, lock, platform);
+            let mut vendor = cached.select_declared(&names, lock, platform);
+            introspect::index_declared_gem_sources(
+                dir, manifest, gem_paths, std::slice::from_ref(path), &mut installed,
+            );
+            for gem in manifest {
+                if gem.source.is_some() || installed.contains_key(&gem.name) {
+                    vendor.remove(&gem.name);
+                }
+                if !installed.contains_key(&gem.name) && !lock.artifacts(&gem.name).is_empty()
+                    && !matches!(gem.source, Some(types::GemSource::Path(_))) {
+                    eprintln!(
+                        "Warning: locked artifact for gem '{}' is not installed; falling back to curated metadata, heuristics and vendor/cache",
+                        gem.name
+                    );
+                }
+            }
+            BundleIndex { names, installed, vendor }
+        }).collect();
+        (indexes, registry.names().cloned().collect())
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "unused-gems")]
 #[command(about = "High-performance scanner for unused gems in Ruby projects")]
@@ -204,21 +252,16 @@ fn main() {
         Arc::new(timed!("cache_load", cache::FileCache::load(&dir)))
     };
 
-    // 1. Parse Gemfile
-    let mut gems = timed!(
+    // Keep each Gemfile paired with its own lock until artifact selection.
+    let mut manifests: Vec<_> = timed!(
         "parse_gemfile",
-        if explicit_gemfiles {
-            gemfile::parse_gemfiles(&dir, &gemfile_paths)
-        } else {
-            gemfile::parse_gemfile(&dir)
-        }
+        gemfile_paths
+            .iter()
+            .map(|path| gemfile::parse_gemfiles(&dir, std::slice::from_ref(path)))
+            .collect()
     );
-    if !cli.quiet {
-        eprintln!("Found {} gem(s) in Gemfile", gems.len());
-    }
 
-    // 2. Concurrent init: (index + scan) || (db_adapters + cable + storage + cache_cfg)
-    let gem_names: Vec<String> = gems.iter().map(|g| g.name.clone()).collect();
+    // 2. Resolve installed artifacts while walking the project.
     let cache_for_scan = Arc::clone(&file_cache);
     let ignore_file_ref = cli.ignore_file.as_deref();
     let ignore_config = timed!(
@@ -226,139 +269,122 @@ fn main() {
         crate::ignore::load_ignore_file(&dir, ignore_file_ref)
     );
     let adapter_overrides = &ignore_config.adapter_overrides;
-    let lockfile = timed!(
+    let locks: Vec<_> = timed!(
         "parse_gemfile_lock",
-        if explicit_gemfiles {
-            lockfile::parse_gemfile_locks(&dir, &gemfile_paths)
-        } else {
-            lockfile::parse_gemfile_lock(&dir)
-        }
+        gemfile_paths
+            .iter()
+            .map(|file| {
+                let path = lockfile::lockfile_path_for(file);
+                let lock = lockfile::parse_lockfile_path(&path);
+                (path, lock)
+            })
+            .collect()
     );
-    let needs_runtime_platform = gems.iter().any(types::GemEntry::has_platform_constraints)
-        || lockfile.has_platform_specific_registry_artifacts();
+    let needs_runtime_platform = manifests
+        .iter()
+        .flatten()
+        .any(types::GemEntry::has_platform_constraints)
+        || locks
+            .iter()
+            .any(|(_, lock)| lock.has_platform_specific_registry_artifacts());
     let runtime_platform = needs_runtime_platform.then(|| platforms::resolve_current_runtime(&dir));
     let current_gem_platform = runtime_platform
         .as_ref()
         .and_then(platforms::RuntimePlatform::gem_platform);
     // Declarations for other platforms never reach Bundler.require on this one.
     if let Some(runtime_platform) = runtime_platform.as_ref() {
-        for gem in &mut gems {
+        for gem in manifests.iter_mut().flatten() {
             gem.retain_declarations_for_platform(runtime_platform.dsl_tokens());
         }
+        if manifests.len() > 1 {
+            let active = |gem: &types::GemEntry| {
+                gem.platforms.is_empty()
+                    || gem
+                        .platforms
+                        .iter()
+                        .any(|p| runtime_platform.dsl_tokens().contains(p))
+            };
+            let active_names: HashSet<_> = manifests
+                .iter()
+                .flatten()
+                .filter(|g| active(g))
+                .map(|g| g.name.clone())
+                .collect();
+            for manifest in &mut manifests {
+                manifest.retain(|g| active(g) || !active_names.contains(&g.name));
+            }
+        }
     }
-    let (
-        (((mut gem_index, vendor_path_index), gem_paths), (mut scan_results, cache_updates)),
-        (db_adapters, (cable_adapters, cache_config_adapters)),
-    ) = timed!(
+    let path_gems: Vec<_> = manifests
+        .iter()
+        .flatten()
+        .filter(|g| matches!(g.source, Some(types::GemSource::Path(_))))
+        .cloned()
+        .collect();
+    let ((indexes, installed_names), (mut scan_results, cache_updates)) = timed!(
         "concurrent_init",
         rayon::join(
             || {
-                rayon::join(
-                    || {
-                        let gp = timed!("find_gem_paths", introspect::find_gem_paths(&dir));
-                        let indexes = rayon::join(
-                            || {
-                                timed!(
-                                    "build_gem_index",
-                                    introspect::build_gem_index_for_lock(
-                                        &gp,
-                                        &lockfile,
-                                        current_gem_platform,
-                                    )
-                                )
-                            },
-                            || {
-                                introspect::build_vendor_cache_path_index_for_lock(
-                                    &dir,
-                                    &lockfile,
-                                    current_gem_platform,
-                                )
-                            },
-                        );
-                        (indexes, gp)
-                    },
-                    || {
-                        timed!(
-                            "scan_source_tree",
-                            scanner::scan_source_tree_with_path_gems(
-                                &dir,
-                                &skip_dirs,
-                                &extra_refs,
-                                cache_for_scan,
-                                walker_threads,
-                                &gems,
-                            )
-                        )
-                    },
+                let gp = timed!("find_gem_paths", introspect::find_gem_paths(&dir));
+                timed!(
+                    "build_gem_index",
+                    BundleIndex::build(&dir, &gp, &manifests, &locks, current_gem_platform)
                 )
             },
             || {
-                rayon::join(
-                    || {
-                        timed!(
-                            "scan_db_adapters",
-                            scan_database_adapters(&dir, adapter_overrides)
-                        )
-                    },
-                    || {
-                        rayon::join(
-                            || {
-                                timed!(
-                                    "scan_cable_adapters",
-                                    scan_cable_adapters(&dir, adapter_overrides)
-                                )
-                            },
-                            || {
-                                timed!(
-                                    "scan_cache_config",
-                                    scan_cache_config(&dir, adapter_overrides)
-                                )
-                            },
-                        )
-                    },
+                timed!(
+                    "scan_source_tree",
+                    scanner::scan_source_tree_with_path_gems(
+                        &dir,
+                        &skip_dirs,
+                        &extra_refs,
+                        cache_for_scan,
+                        walker_threads,
+                        &path_gems,
+                    )
                 )
             },
         )
     );
-    let lockfile_paths: Vec<PathBuf> = gemfile_paths
-        .iter()
-        .map(|gemfile| lockfile::lockfile_path_for(gemfile))
-        .collect();
-    introspect::index_declared_gem_sources(
-        &dir,
-        &gems,
-        &gem_paths,
-        &lockfile_paths,
-        &mut gem_index,
-    );
-    for gem in &gems {
-        if !gem_index.contains_key(&gem.name)
-            && !lockfile.artifacts(&gem.name).is_empty()
-            && !matches!(gem.source, Some(types::GemSource::Path(_)))
-        {
-            eprintln!(
-                "Warning: locked artifact for gem '{}' is not installed; falling back to curated metadata, heuristics and vendor/cache",
-                gem.name
-            );
-        }
+    let mut gems = if manifests.len() == 1 {
+        manifests.pop().unwrap()
+    } else {
+        gemfile::merge_entries(manifests.into_iter().flatten())
+    };
+    let lockfile = locks
+        .into_iter()
+        .map(|(_, lock)| lock)
+        .reduce(|mut merged, lock| {
+            merged.merge(lock);
+            merged
+        })
+        .unwrap_or_default();
+    if !cli.quiet {
+        eprintln!("Found {} gem(s) in Gemfile", gems.len());
     }
-    // Attachment `service:` symbols come from the parallel source walk.
+    let db_adapters = timed!(
+        "scan_db_adapters",
+        scan_database_adapters(&scan_results, adapter_overrides)
+    );
+    let cable_adapters = timed!(
+        "scan_cable_adapters",
+        scan_cable_adapters(&scan_results, adapter_overrides)
+    );
+    let cache_config_adapters = timed!(
+        "scan_cache_config",
+        scan_cache_config(&scan_results, adapter_overrides)
+    );
     let storage_adapters = timed!(
         "scan_storage_adapters",
-        scan_storage_adapters(&dir, adapter_overrides, &scan_results.storage_services)
+        scan_storage_adapters(
+            &scan_results,
+            adapter_overrides,
+            &scan_results.storage_services
+        )
     );
 
     // Apply cache updates from the walk
-    let mut file_cache = match Arc::try_unwrap(file_cache) {
-        Ok(fc) => fc,
-        Err(_arc) => {
-            if cli.no_cache {
-                cache::FileCache::disabled()
-            } else {
-                timed!("cache_reload", cache::FileCache::load(&dir))
-            }
-        }
-    };
+    let mut file_cache = Arc::into_inner(file_cache).expect("all walker threads have joined");
     for update in cache_updates {
         file_cache.put(update);
     }
@@ -370,27 +396,37 @@ fn main() {
     }
 
     // 2b+3. Script scanning || resolve require paths (concurrent)
-    let namespace_claims = introspect::NamespaceClaims::build(&gem_names, gem_index.keys())
+    let gem_names: Vec<_> = gems.iter().map(|g| g.name.clone()).collect();
+    let namespace_claims = introspect::NamespaceClaims::build(&gem_names, &installed_names)
         .with_lock_dependencies(lockfile.dependencies());
     let (script_refs, _) = timed!(
         "scripts+resolve",
         rayon::join(
             || {
-                scripts::scan_scripts_for_gem_usage(
-                    &dir,
-                    &gem_names,
-                    &gem_index,
-                    &scan_results.script_files,
-                )
+                let mut refs: HashMap<String, HashSet<String>> = HashMap::new();
+                for index in &indexes {
+                    for (name, files) in scripts::resolve_commands(
+                        &index.names,
+                        &index.installed,
+                        &scan_results.script_files,
+                    ) {
+                        refs.entry(name).or_default().extend(files);
+                    }
+                }
+                refs
             },
             || {
                 gems.par_iter_mut().for_each(|gem| {
                     let mut declared = std::mem::take(&mut gem.require_paths);
-                    let heuristic = resolve_require_paths(gem, &gem_index, &namespace_claims);
-                    for p in heuristic {
-                        if !declared.contains(&p) {
-                            declared.push(p);
+                    for index in indexes.iter().filter(|index| index.declares(gem)) {
+                        for p in resolve_require_paths(gem, &index.installed, &namespace_claims) {
+                            if !declared.contains(&p) {
+                                declared.push(p);
+                            }
                         }
+                    }
+                    if indexes.len() > 1 {
+                        declared.sort();
                     }
                     gem.require_paths = declared;
                 })
@@ -399,18 +435,29 @@ fn main() {
     );
 
     // 4. First pass match on require paths only (no module names yet)
+    let detailed = baseline.is_none()
+        && !cli.sarif
+        && (cli.output == "json" || (cli.output == "text" && cli.verbose));
     let mut results = timed!(
         "match_gem_usage",
-        matcher::match_gem_usage(&gems, &scan_results)
+        matcher::match_subset(
+            &gems,
+            &(0..gems.len()).collect::<Vec<_>>(),
+            &scan_results,
+            detailed
+        )
     );
 
-    // 4b. Merge adapter evidence (computed in concurrent init)
+    // 4b. Merge adapter evidence from the walk.
     let mut adapter_evidence: Vec<(&str, &str, &str, &str)> = Vec::new();
     for (adapter_map, kind, source) in [
         (&db_adapters, "database", "config/database.yml"),
         (&cable_adapters, "cable", "config/cable.yml"),
         (&storage_adapters, "storage", "config/storage.yml"),
     ] {
+        let Some((source, _)) = yaml_config(&scan_results, source) else {
+            continue;
+        };
         for (gem_name, adapter) in adapter_map {
             adapter_evidence.push((gem_name, adapter, kind, source));
         }
@@ -418,7 +465,7 @@ fn main() {
     for (gem_name, (store, source)) in &cache_config_adapters {
         adapter_evidence.push((gem_name, store, "cache", source));
     }
-    let system_test_gems = scan_system_test_drivers(&dir, &scan_results);
+    let system_test_gems = scan_system_test_drivers(&scan_results);
     for (gem_name, (driver, source)) in &system_test_gems {
         adapter_evidence.push((gem_name, driver, "system_test", source));
     }
@@ -427,21 +474,22 @@ fn main() {
             continue;
         }
         if let Some(result) = results.get_mut(gem_name) {
+            if !detailed {
+                result.status = GemStatus::Used;
+                continue;
+            }
             result.evidence.push(types::Evidence::DatabaseAdapter {
                 adapter: adapter.to_string(),
                 kind: kind.to_string(),
                 source: source.to_string(),
             });
-            if result.status != GemStatus::Used {
-                result.files.push(source.to_string());
-                result.files.sort();
-                result.status = GemStatus::Used;
-            }
+            result.files.push(source.to_string());
+            result.status = GemStatus::Used;
         }
     }
 
     // 5. Merge script/CI evidence before lazy introspection check
-    merge_script_refs(&mut results, &script_refs, &scan_results, false);
+    merge_script_refs(&mut results, &script_refs, &scan_results, detailed);
 
     // 6. Lazy introspection: only resolve module names for gems not yet matched
     let unresolved: Vec<usize> = gems
@@ -462,24 +510,29 @@ fn main() {
                 .par_iter()
                 .map(|&i| {
                     let gem = &gems[i];
-                    let modules = resolve_module_names(gem, &gem_index, &namespace_claims);
-                    // Lazy vendor/cache fallback for gems that aren't installed:
-                    // list the tarball's real require names (bounded).
-                    let vendor_paths = if gem.source.is_none() && !gem_index.contains_key(&gem.name)
-                    {
-                        vendor_path_index
-                            .get(&gem.name)
-                            .and_then(|path| {
-                                introspect::vendor_gem_require_paths(
-                                    path,
-                                    &gem.name,
-                                    &namespace_claims,
-                                )
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                    let mut modules = Vec::new();
+                    let mut vendor_paths = Vec::new();
+                    for index in indexes.iter().filter(|index| index.declares(gem)) {
+                        modules.extend(resolve_module_names(
+                            gem,
+                            &index.installed,
+                            &namespace_claims,
+                        ));
+                        if let Some(path) = index.vendor.get(&gem.name) {
+                            if let Some(paths) = introspect::vendor_gem_require_paths(
+                                path,
+                                &gem.name,
+                                &namespace_claims,
+                            ) {
+                                vendor_paths.extend(paths);
+                            }
+                        }
+                    }
+                    if indexes.len() > 1 {
+                        modules.sort();
+                        modules.dedup();
+                        vendor_paths.sort();
+                    }
                     (i, modules, vendor_paths)
                 })
                 .collect();
@@ -494,7 +547,7 @@ fn main() {
         });
         // Re-match only unresolved gems with module names
         timed!("rematch_unresolved", {
-            let updated = matcher::match_gem_subset(&gems, &unresolved, &scan_results);
+            let updated = matcher::match_subset(&gems, &unresolved, &scan_results, detailed);
             for (name, new_result) in updated {
                 if let Some(existing) = results.get(&name) {
                     if existing.status != GemStatus::Used {
@@ -503,8 +556,6 @@ fn main() {
                 }
             }
         });
-        // Re-merge script refs for newly resolved gems
-        merge_script_refs(&mut results, &script_refs, &scan_results, true);
     }
 
     if !cli.quiet {
@@ -628,39 +679,26 @@ fn main() {
 }
 
 /// Merge script/CI evidence into gem results.
-/// When `only_if_not_used` is true, skip gems already marked Used.
 fn merge_script_refs(
     results: &mut HashMap<String, types::GemResult>,
     script_refs: &HashMap<String, HashSet<String>>,
     scan_results: &types::ScanResults,
-    only_if_not_used: bool,
+    detailed: bool,
 ) {
     for (gem_name, files) in script_refs {
         if let Some(result) = results.get_mut(gem_name) {
-            if only_if_not_used && (result.status == GemStatus::Used || files.is_empty()) {
-                continue;
-            }
             for f in files
                 .iter()
                 .filter(|f| !scan_results.file_is_owned_by(f, gem_name))
             {
+                result.status = GemStatus::Used;
+                if !detailed {
+                    break;
+                }
+                result.files.push(f.clone());
                 result
                     .evidence
                     .push(types::Evidence::Script { file: f.clone() });
-            }
-            // Dedup via HashSet then sort once — avoids quadratic per-iteration sort/dedup.
-            let mut set: HashSet<String> = std::mem::take(&mut result.files).into_iter().collect();
-            for f in files
-                .iter()
-                .filter(|f| !scan_results.file_is_owned_by(f, gem_name))
-            {
-                set.insert(f.clone());
-            }
-            let mut merged: Vec<String> = set.into_iter().collect();
-            merged.sort();
-            result.files = merged;
-            if !result.files.is_empty() {
-                result.status = GemStatus::Used;
             }
         }
     }
@@ -795,23 +833,11 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// Read a YAML config file, falling back to its `.yml.erb` variant if the plain
-/// `.yml` is absent. ERB blocks are blanked out so scanners can inspect the
-/// remaining static configuration without evaluating Ruby.
-fn read_yaml_or_erb(yml_path: &std::path::Path) -> Option<String> {
-    read_yaml_or_erb_raw(yml_path).map(|c| strip_erb_blocks(&c))
-}
-
-fn read_yaml_or_erb_raw(yml_path: &std::path::Path) -> Option<String> {
-    if let Ok(c) = std::fs::read_to_string(yml_path) {
-        return Some(c);
-    }
-    let erb_path = {
-        let mut s = yml_path.as_os_str().to_owned();
-        s.push(".erb");
-        std::path::PathBuf::from(s)
-    };
-    std::fs::read_to_string(&erb_path).ok()
+fn yaml_config<'a>(scan: &'a types::ScanResults, path: &str) -> Option<(&'a str, &'a str)> {
+    scan.config_files
+        .get_key_value(path)
+        .or_else(|| scan.config_files.get_key_value(&format!("{path}.erb")))
+        .map(|(file, content)| (file.as_str(), content.as_str()))
 }
 
 fn strip_erb_blocks(input: &str) -> String {
@@ -853,15 +879,13 @@ fn strip_erb_blocks(input: &str) -> String {
 
 /// Scan config/database.yml (or .yml.erb) for adapter: values and map them to gem names.
 fn scan_database_adapters(
-    dir: &std::path::Path,
+    scan: &types::ScanResults,
     overrides: &adapters::AdapterOverrides,
 ) -> std::collections::HashMap<String, String> {
-    let db_yml = dir.join("config").join("database.yml");
-    let raw = match read_yaml_or_erb_raw(&db_yml) {
-        Some(c) => c,
-        None => return std::collections::HashMap::new(),
+    let Some((_, raw)) = yaml_config(scan, "config/database.yml") else {
+        return HashMap::new();
     };
-    let content = strip_erb_blocks(&raw);
+    let content = strip_erb_blocks(raw);
 
     static ADAPTER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"(?m)^[ \t]*adapter:[ \t]*(\S+)").unwrap()
@@ -878,7 +902,7 @@ fn scan_database_adapters(
         .collect();
     found.extend(
         URL_RE
-            .captures_iter(&raw)
+            .captures_iter(raw)
             .filter_map(|cap| adapters::database_url_adapter(&cap[1])),
     );
 
@@ -893,14 +917,13 @@ fn scan_database_adapters(
 
 /// Scan config/cable.yml (or .yml.erb) for adapter: values and map them to gem names.
 fn scan_cable_adapters(
-    dir: &std::path::Path,
+    scan: &types::ScanResults,
     overrides: &adapters::AdapterOverrides,
 ) -> std::collections::HashMap<String, String> {
-    let cable_yml = dir.join("config").join("cable.yml");
-    let content = match read_yaml_or_erb(&cable_yml) {
-        Some(c) => c,
-        None => return std::collections::HashMap::new(),
+    let Some((_, raw)) = yaml_config(scan, "config/cable.yml") else {
+        return HashMap::new();
     };
+    let content = strip_erb_blocks(raw);
 
     static ADAPTER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"(?m)^[ \t]*adapter:[ \t]*(\S+)").unwrap()
@@ -920,31 +943,24 @@ fn scan_cable_adapters(
 /// Services are selected by configuration and attachment declarations collected
 /// during the source walk. Mirror services credit their backing adapters.
 fn scan_storage_adapters(
-    dir: &std::path::Path,
+    scan: &types::ScanResults,
     overrides: &adapters::AdapterOverrides,
     selected_services: &HashSet<String>,
 ) -> std::collections::HashMap<String, String> {
-    let storage_yml = dir.join("config").join("storage.yml");
-    let content = match read_yaml_or_erb(&storage_yml) {
-        Some(c) => c,
-        None => return std::collections::HashMap::new(),
+    let Some((storage_yml, raw)) = yaml_config(scan, "config/storage.yml") else {
+        return HashMap::new();
     };
+    let content = strip_erb_blocks(raw);
 
     let mut services = match serde_yaml::from_str::<serde_yaml::Value>(&content) {
         Ok(services) => services,
         Err(error) => {
-            eprintln!(
-                "Warning: could not parse {}: {error}",
-                storage_yml.display()
-            );
+            eprintln!("Warning: could not parse {}: {error}", storage_yml);
             return std::collections::HashMap::new();
         }
     };
     if let Err(error) = services.apply_merge() {
-        eprintln!(
-            "Warning: could not merge {}: {error}",
-            storage_yml.display()
-        );
+        eprintln!("Warning: could not merge {}: {error}", storage_yml);
         return std::collections::HashMap::new();
     }
 
@@ -982,45 +998,14 @@ fn scan_storage_adapters(
 /// Scan config/environments/*.rb and config/application.rb for cache_store settings.
 /// Maps gem → (store, relative source file).
 fn scan_cache_config(
-    dir: &std::path::Path,
+    scan: &types::ScanResults,
     overrides: &adapters::AdapterOverrides,
 ) -> std::collections::HashMap<String, (String, String)> {
-    static CACHE_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(
-            r"(?m)^[ \t]*(?:config|Rails\.application\.config)\.cache_store\s*=\s*:(\w+)",
-        )
-        .unwrap()
-    });
-
     let mut adapters = std::collections::HashMap::new();
-    let mut files_to_check = vec![dir.join("config").join("application.rb")];
-    let envs_dir = dir.join("config").join("environments");
-    if envs_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&envs_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().is_some_and(|e| e == "rb") {
-                    files_to_check.push(p);
-                }
-            }
-        }
-    }
-
-    for file in files_to_check {
-        let content = match std::fs::read_to_string(&file) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        for cap in CACHE_RE.captures_iter(&content) {
-            let store = &cap[1];
-            let gem_name = adapters::cache_gem(store, overrides);
-            if let Some(gem) = gem_name {
-                let source = file
-                    .strip_prefix(dir)
-                    .unwrap_or(&file)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                adapters.insert(gem, (store.to_string(), source));
+    for (file, fact) in &scan.rails {
+        if let types::RailsFact::CacheStore(store) = fact {
+            if let Some(gem) = adapters::cache_gem(store, overrides) {
+                adapters.insert(gem, (store.clone(), file.replace('\\', "/")));
             }
         }
     }
@@ -1029,27 +1014,13 @@ fn scan_cache_config(
 
 /// Rails system tests load Capybara implicitly and pick a driver by symbol
 /// (`driven_by :selenium`), so neither gem is required or referenced by
-/// constant. Only files that reference `ActionDispatch::SystemTestCase` or
-/// `Capybara` are read. Maps gem → (driver or base class, relative file).
+/// constant. Maps gem → (driver or base class, relative file).
 fn scan_system_test_drivers(
-    dir: &Path,
     scan_results: &types::ScanResults,
 ) -> HashMap<String, (String, String)> {
-    static DRIVER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(
-            r"(?m)^[ \t]*(?:driven_by[ \t(]+|Capybara\.(?:default|javascript)_driver[ \t]*=[ \t]*):(\w+)",
-        )
-        .unwrap()
-    });
     const SYSTEM_TEST_CASE: &str = "ActionDispatch::SystemTestCase";
 
     let mut found = HashMap::new();
-    let mut files: Vec<&String> = Vec::new();
-    for (module, module_files) in &scan_results.modules {
-        if module == SYSTEM_TEST_CASE || module == "Capybara" || module.starts_with("Capybara::") {
-            files.extend(module_files);
-        }
-    }
     if let Some(module_files) = scan_results.modules.get(SYSTEM_TEST_CASE) {
         if let Some(file) = module_files
             .iter()
@@ -1058,18 +1029,13 @@ fn scan_system_test_drivers(
         {
             found.insert(
                 "capybara".to_string(),
-                (SYSTEM_TEST_CASE.to_string(), file.clone()),
+                (SYSTEM_TEST_CASE.to_string(), file.to_string()),
             );
         }
     }
-    files.sort();
-    files.dedup();
-    for file in files {
-        let Ok(content) = std::fs::read_to_string(dir.join(file)) else {
-            continue;
-        };
-        for cap in DRIVER_RE.captures_iter(&content) {
-            let gem = match &cap[1] {
+    for (file, fact) in &scan_results.rails {
+        if let types::RailsFact::Driver(driver) = fact {
+            let gem = match driver.as_str() {
                 d if d.starts_with("selenium") => "selenium-webdriver",
                 "cuprite" => "cuprite",
                 "apparition" => "apparition",
@@ -1083,7 +1049,7 @@ fn scan_system_test_drivers(
             }
             found
                 .entry(gem.to_string())
-                .or_insert_with(|| (cap[1].to_string(), file.clone()));
+                .or_insert_with(|| (driver.clone(), file.clone()));
         }
     }
     found
@@ -1408,7 +1374,8 @@ mod tests {
         writeln!(f, "  host: <%= ENV['DB_HOST'] %>").unwrap();
         drop(f);
 
-        let adapters = scan_database_adapters(tmp.path(), &adapters::AdapterOverrides::default());
+        let adapters =
+            scan_database_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
         assert_eq!(adapters.get("pg").map(|s| s.as_str()), Some("postgresql"));
     }
 
@@ -1423,7 +1390,8 @@ mod tests {
         )
         .unwrap();
 
-        let adapters = scan_database_adapters(tmp.path(), &adapters::AdapterOverrides::default());
+        let adapters =
+            scan_database_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
         assert!(!adapters.contains_key("<%="));
         assert!(adapters.is_empty());
     }
@@ -1439,7 +1407,8 @@ mod tests {
         )
         .unwrap();
 
-        let adapters = scan_database_adapters(tmp.path(), &adapters::AdapterOverrides::default());
+        let adapters =
+            scan_database_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
         for (gem, adapter) in [
             ("activerecord-postgis-adapter", "postgis"),
             ("pg", "postgis"),
@@ -1470,7 +1439,8 @@ mod tests {
         )
         .unwrap();
 
-        let adapters = scan_cable_adapters(tmp.path(), &adapters::AdapterOverrides::default());
+        let adapters =
+            scan_cable_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
         assert_eq!(adapters.len(), 1);
         assert_eq!(adapters.get("redis").map(String::as_str), Some("redis"));
     }
@@ -1495,7 +1465,8 @@ mod tests {
         )
         .unwrap();
 
-        let adapters = scan_cable_adapters(tmp.path(), &adapters::AdapterOverrides::default());
+        let adapters =
+            scan_cable_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
         assert_eq!(adapters.get("redis").map(|s| s.as_str()), Some("redis"));
     }
 
@@ -1647,18 +1618,22 @@ config.active_storage.service = :amazon
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         std::fs::write(tmp.path().join("config/storage.yml"), "amazon: [\n").unwrap();
         assert!(scan_storage_adapters(
-            tmp.path(),
+            &walk(tmp.path()),
             &adapters::AdapterOverrides::default(),
             &HashSet::from(["amazon".to_string()])
         )
         .is_empty());
     }
 
-    fn storage_adapters_after_walk(dir: &std::path::Path) -> HashMap<String, String> {
+    fn walk(dir: &Path) -> types::ScanResults {
         let cache = Arc::new(cache::FileCache::disabled());
-        let (results, _) = scanner::scan_source_tree(dir, &scanner::default_skip_dirs(), cache);
+        scanner::scan_source_tree(dir, &scanner::default_skip_dirs(), cache).0
+    }
+
+    fn storage_adapters_after_walk(dir: &std::path::Path) -> HashMap<String, String> {
+        let results = walk(dir);
         scan_storage_adapters(
-            dir,
+            &results,
             &adapters::AdapterOverrides::default(),
             &results.storage_services,
         )
@@ -1745,7 +1720,7 @@ config.active_storage.service = :amazon
         )
         .unwrap();
 
-        let adapters = scan_cache_config(tmp.path(), &adapters::AdapterOverrides::default());
+        let adapters = scan_cache_config(&walk(tmp.path()), &adapters::AdapterOverrides::default());
         assert!(!adapters.contains_key("dalli"));
     }
 
@@ -1760,7 +1735,7 @@ config.active_storage.service = :amazon
         )
         .unwrap();
 
-        let adapters = scan_cache_config(tmp.path(), &adapters::AdapterOverrides::default());
+        let adapters = scan_cache_config(&walk(tmp.path()), &adapters::AdapterOverrides::default());
         assert_eq!(adapters.len(), 1);
         assert_eq!(
             adapters.get("redis"),
@@ -1780,17 +1755,11 @@ config.active_storage.service = :amazon
             "class ApplicationSystemTestCase < ActionDispatch::SystemTestCase\n  driven_by :selenium, using: :headless_chrome\nend\n",
         )
         .unwrap();
-        let modules = HashMap::from([(
-            "ActionDispatch::SystemTestCase".to_string(),
-            HashSet::from(["test/application_system_test_case.rb".to_string()]),
-        )]);
-
-        let scan_results = types::ScanResults {
-            modules,
-            ..types::ScanResults::default()
-        };
-        let found = scan_system_test_drivers(tmp.path(), &scan_results);
-        let file = "test/application_system_test_case.rb".to_string();
+        let found = scan_system_test_drivers(&walk(tmp.path()));
+        let file = Path::new("test")
+            .join("application_system_test_case.rb")
+            .display()
+            .to_string();
         assert_eq!(
             found.get("capybara"),
             Some(&("ActionDispatch::SystemTestCase".to_string(), file.clone()))
@@ -1799,7 +1768,7 @@ config.active_storage.service = :amazon
             found.get("selenium-webdriver"),
             Some(&("selenium".to_string(), file))
         );
-        assert!(scan_system_test_drivers(tmp.path(), &types::ScanResults::default()).is_empty());
+        assert!(scan_system_test_drivers(&types::ScanResults::default()).is_empty());
     }
 
     #[test]
@@ -1814,7 +1783,8 @@ config.active_storage.service = :amazon
         )
         .unwrap();
 
-        let adapters = scan_database_adapters(tmp.path(), &adapters::AdapterOverrides::default());
+        let adapters =
+            scan_database_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
         // .yml takes precedence
         assert_eq!(adapters.get("mysql2").map(|s| s.as_str()), Some("mysql2"));
         assert!(!adapters.contains_key("pg"));

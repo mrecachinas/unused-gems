@@ -154,6 +154,7 @@ fn eval_gemfile_file(ctx: &mut ParseCtx, path: &Path, scope: &DslScope) {
 
     let mut visitor = GemfileVisitor {
         ctx,
+        newlines: memchr::memchr_iter(b'\n', &source).collect(),
         source: &source,
         gemfile_path: path.clone(),
         base_dir,
@@ -165,6 +166,7 @@ fn eval_gemfile_file(ctx: &mut ParseCtx, path: &Path, scope: &DslScope) {
 }
 
 struct GemfileVisitor<'a, 's> {
+    newlines: Vec<usize>,
     ctx: &'a mut ParseCtx,
     source: &'s [u8],
     gemfile_path: PathBuf,
@@ -278,12 +280,18 @@ impl GemfileVisitor<'_, '_> {
         }
 
         let declaration = GemDeclaration {
+            source: source.clone(),
+            require_paths: require_paths.clone(),
             groups: groups.clone(),
             platforms: platforms.clone(),
             autorequire,
             install_if: InstallCondition::all(&conditions),
             file: Some(self.gemfile_path.clone()),
-            line: Some(line_of(self.source, node.location().start_offset())),
+            line: Some(
+                self.newlines
+                    .partition_point(|&i| i < node.location().start_offset())
+                    + 1,
+            ),
         };
 
         self.ctx.gems.push(PendingGem {
@@ -445,7 +453,10 @@ impl GemfileVisitor<'_, '_> {
         // Bundler >= 2.6 adds the gemspec's own gem via `add_dependency`, bypassing the
         // enclosing `group`/`platforms`/`install_if` blocks: it is always [:default] on
         // all platforms, and development dependencies get only `development_group`.
-        let line = line_of(self.source, node.location().start_offset());
+        let line = self
+            .newlines
+            .partition_point(|&i| i < node.location().start_offset())
+            + 1;
         register_gemspec(
             self.ctx,
             spec,
@@ -1023,6 +1034,7 @@ fn load_gemspec(spec_path: &Path, spec_dir: &Path) -> Option<ParsedGemspec> {
 
     let parse_result = ruby_prism::parse(&source);
     let mut visitor = GemspecVisitor {
+        newlines: memchr::memchr_iter(b'\n', &source).collect(),
         source: &source,
         spec_path: spec_path.to_path_buf(),
         receiver_names: HashSet::new(),
@@ -1057,6 +1069,8 @@ fn register_gemspec(
     debug_assert!(spec.path.is_file());
 
     let declaration = |groups: Vec<String>, file: &Path, line: usize| GemDeclaration {
+        require_paths: Vec::new(),
+        source: None,
         groups,
         platforms: Vec::new(),
         autorequire: true,
@@ -1071,7 +1085,10 @@ fn register_gemspec(
             name: spec.name,
             groups: self_groups.clone(),
             source: Some(GemSource::Path(spec_dir.to_path_buf())),
-            declarations: vec![declaration(self_groups, gemfile_path, line)],
+            declarations: vec![GemDeclaration {
+                source: Some(GemSource::Path(spec_dir.to_path_buf())),
+                ..declaration(self_groups, gemfile_path, line)
+            }],
             ..GemEntry::default()
         },
         gemspec_dev_dep: false,
@@ -1108,6 +1125,7 @@ fn gemspec_stem(spec_path: &Path, spec_dir: &Path) -> String {
 }
 
 struct GemspecVisitor<'s> {
+    newlines: Vec<usize>,
     source: &'s [u8],
     spec_path: PathBuf,
     /// Local variable names bound to a `Gem::Specification` instance.
@@ -1211,7 +1229,10 @@ impl Visit<'_> for GemspecVisitor<'_> {
                             // Runtime dependencies belong to the gem itself, not to the
                             // top-level Gemfile, so only development deps are recorded.
                             if is_dev {
-                                let line = line_of(self.source, node.location().start_offset());
+                                let line = self
+                                    .newlines
+                                    .partition_point(|&i| i < node.location().start_offset())
+                                    + 1;
                                 self.development_deps.push((dep, line));
                             }
                         }
@@ -1242,14 +1263,17 @@ fn merge_duplicate_gems(gems: Vec<PendingGem>) -> Vec<GemEntry> {
         .filter(|p| !p.gemspec_dev_dep)
         .map(|p| p.entry.name.clone())
         .collect();
+    merge_entries(gems.into_iter().filter_map(|pending| {
+        (!pending.gemspec_dev_dep || !declared_in_gemfile.contains(&pending.entry.name))
+            .then_some(pending.entry)
+    }))
+}
+
+/// Merge independent bundles only after resolving their own declarations.
+pub fn merge_entries(gems: impl IntoIterator<Item = GemEntry>) -> Vec<GemEntry> {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut result: Vec<GemEntry> = Vec::new();
-
-    for pending in gems {
-        if pending.gemspec_dev_dep && declared_in_gemfile.contains(&pending.entry.name) {
-            continue;
-        }
-        let gem = pending.entry;
+    for gem in gems {
         let idx = match seen.get(&gem.name) {
             Some(&idx) => idx,
             None => {

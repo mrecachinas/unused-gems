@@ -1,16 +1,18 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-const CACHE_VERSION: u32 = 11; // bumped: Ruby shebang files use full lexical filtering
+const CACHE_VERSION: u32 = 12;
 const CACHE_FILE: &str = ".unused_gems_cache";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CacheEntry {
+    #[serde(skip)]
+    visited: AtomicBool,
     mtime_secs: u64,
     mtime_nanos: u32,
     size: u64,
@@ -21,12 +23,15 @@ pub(crate) struct CacheEntry {
     pub(crate) bundler_groups: Vec<String>,
     pub(crate) bundler_require_all: bool,
     pub(crate) storage_services: Vec<String>,
+    pub(crate) rails: Vec<crate::types::RailsFact>,
 }
 
 /// Scan result for one file, produced by the walker on a cache miss and
 /// applied to the cache afterwards.
 #[derive(Debug, Clone)]
 pub struct CacheUpdate {
+    #[cfg(not(unix))]
+    pub content_fingerprint: u64,
     pub rel_path: String,
     pub mtime: SystemTime,
     pub size: u64,
@@ -35,6 +40,7 @@ pub struct CacheUpdate {
     pub bundler_groups: Vec<String>,
     pub bundler_require_all: bool,
     pub storage_services: Vec<String>,
+    pub rails: Vec<crate::types::RailsFact>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -49,19 +55,10 @@ struct CacheFileRef<'a> {
     entries: &'a HashMap<String, CacheEntry>,
 }
 
-#[derive(Default)]
-struct CacheState {
-    entries: HashMap<String, CacheEntry>,
-    /// Files looked up by the source walk. `None` until the first lookup; when
-    /// set, `save` drops entries for files the walk no longer visits.
-    visited: Option<HashSet<String>>,
-}
-
 pub struct FileCache {
-    /// Wrapped in Mutex so we can `take()` (consume) entries on cache hit
-    /// without cloning. Lock is held only briefly per file.
-    state: Mutex<CacheState>,
-    dirty: std::sync::atomic::AtomicBool,
+    entries: HashMap<String, CacheEntry>,
+    walked: AtomicBool,
+    dirty: bool,
     cache_path: std::path::PathBuf,
 }
 
@@ -69,11 +66,14 @@ impl FileCache {
     pub fn load(dir: &Path) -> Self {
         let cache_path = dir.join(CACHE_FILE);
         let entries = if let Ok(data) = std::fs::read(&cache_path) {
-            if let Ok(cf) = bincode::deserialize::<CacheFile>(&data) {
-                if cf.version == CACHE_VERSION {
-                    cf.entries
-                } else {
-                    HashMap::new()
+            // Check the fixed-width bincode header before decoding changed entry layouts.
+            if data.starts_with(&CACHE_VERSION.to_le_bytes()) {
+                match bincode::deserialize::<CacheFile>(&data) {
+                    Ok(cf) => cf.entries,
+                    Err(err) => {
+                        eprintln!("Warning: cannot decode {}: {err}", cache_path.display());
+                        HashMap::new()
+                    }
                 }
             } else {
                 HashMap::new()
@@ -82,151 +82,104 @@ impl FileCache {
             HashMap::new()
         };
         FileCache {
-            state: Mutex::new(CacheState {
-                entries,
-                visited: None,
-            }),
-            dirty: std::sync::atomic::AtomicBool::new(false),
+            entries,
+            walked: AtomicBool::new(false),
+            dirty: false,
             cache_path,
         }
     }
 
     pub fn disabled() -> Self {
         FileCache {
-            state: Mutex::new(CacheState::default()),
-            dirty: std::sync::atomic::AtomicBool::new(false),
+            entries: HashMap::new(),
+            walked: AtomicBool::new(false),
+            dirty: false,
             cache_path: std::path::PathBuf::new(),
         }
     }
 
-    /// Check cache for a file. Returns a borrowed CacheEntry clone on hit.
-    /// Kept for tests / external readers; scanner uses `take()` to avoid clones.
-    #[allow(dead_code)]
-    pub(crate) fn get(&self, rel_path: &str, mtime: SystemTime, size: u64) -> Option<CacheEntry> {
-        let state = self.state.lock().unwrap();
-        let entry = state.entries.get(rel_path)?;
+    pub(crate) fn begin_walk(&self) {
+        self.walked.store(true, Ordering::Relaxed);
+    }
+
+    fn get(&self, rel_path: &str, mtime: SystemTime, size: u64) -> Option<&CacheEntry> {
+        let entry = self.entries.get(rel_path)?;
         let duration = mtime.duration_since(SystemTime::UNIX_EPOCH).ok()?;
         let mtime_secs = duration.as_secs();
         let mtime_nanos = duration.subsec_nanos();
         if entry.mtime_secs == mtime_secs && entry.mtime_nanos == mtime_nanos && entry.size == size
         {
-            Some(CacheEntry {
-                mtime_secs: entry.mtime_secs,
-                mtime_nanos: entry.mtime_nanos,
-                size: entry.size,
-                #[cfg(not(unix))]
-                content_fingerprint: entry.content_fingerprint,
-                requires: entry.requires.clone(),
-                modules: entry.modules.clone(),
-                bundler_groups: entry.bundler_groups.clone(),
-                bundler_require_all: entry.bundler_require_all,
-                storage_services: entry.storage_services.clone(),
-            })
+            Some(entry)
         } else {
             None
         }
     }
 
-    /// Consume the cache entry on hit (removes from internal map, returns owned CacheEntry).
-    /// This avoids cloning the inner Vec<String>s on the hot path.
-    /// If validation fails, the entry is left in place.
-    /// Every lookup records `rel_path` as visited so `save` can prune entries
-    /// for files that no longer exist (or are no longer scanned).
-    pub(crate) fn take(
+    /// The walk shares immutable entries. Only the per-entry visit bit changes.
+    pub(crate) fn lookup(
         &self,
         rel_path: &str,
         mtime: SystemTime,
         size: u64,
-        _path: &Path,
-    ) -> Option<CacheEntry> {
-        let mut state = self.state.lock().unwrap();
-        state
-            .visited
-            .get_or_insert_with(HashSet::new)
-            .insert(rel_path.to_string());
-        // Validate before removing
-        let entry = state.entries.get(rel_path)?;
-        let duration = mtime.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-        let mtime_secs = duration.as_secs();
-        let mtime_nanos = duration.subsec_nanos();
-        if entry.mtime_secs != mtime_secs || entry.mtime_nanos != mtime_nanos || entry.size != size
-        {
-            return None;
-        }
+        #[cfg(not(unix))] fingerprint: u64,
+    ) -> Option<&CacheEntry> {
+        let entry = self.get(rel_path, mtime, size)?;
         #[cfg(not(unix))]
-        if entry.content_fingerprint != content_fingerprint(_path) {
+        if entry.content_fingerprint != fingerprint {
             return None;
         }
-        state.entries.remove(rel_path)
-    }
-
-    /// Re-insert a previously `take()`n entry back into the cache without marking
-    /// it dirty. Used by the scanner cache-hit path to preserve durability while
-    /// avoiding spurious cache_buf round-trips.
-    pub(crate) fn reinsert(&self, rel_path: String, entry: CacheEntry) {
-        self.state.lock().unwrap().entries.insert(rel_path, entry);
+        entry.visited.store(true, Ordering::Relaxed);
+        Some(entry)
     }
 
     /// Insert/update a cache entry.
     pub fn put(&mut self, update: CacheUpdate) {
-        #[cfg(not(unix))]
-        let content_fingerprint = self
-            .cache_path
-            .parent()
-            .map(|root| content_fingerprint(&root.join(&update.rel_path)))
-            .unwrap_or_default();
         let duration = update
             .mtime
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
         let mtime_secs = duration.as_secs();
         let mtime_nanos = duration.subsec_nanos();
-        self.state.lock().unwrap().entries.insert(
+        self.entries.insert(
             update.rel_path,
             CacheEntry {
+                visited: AtomicBool::new(true),
                 mtime_secs,
                 mtime_nanos,
                 size: update.size,
                 #[cfg(not(unix))]
-                content_fingerprint,
+                content_fingerprint: update.content_fingerprint,
                 requires: update.requires,
                 modules: update.modules,
                 bundler_groups: update.bundler_groups,
                 bundler_require_all: update.bundler_require_all,
                 storage_services: update.storage_services,
+                rails: update.rails,
             },
         );
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.dirty = true;
     }
 
     /// Write cache to disk if modified, dropping entries for files the walk did
     /// not visit. The file is written to a temporary sibling and renamed into
     /// place so readers never observe a partially written cache.
-    pub fn save(&self) {
+    pub fn save(&mut self) {
         if self.cache_path.as_os_str().is_empty() {
             return;
         }
-        let mut state = self.state.lock().unwrap();
-        let CacheState { entries, visited } = &mut *state;
-        let mut pruned = false;
-        if let Some(visited) = visited {
-            let before = entries.len();
-            entries.retain(|rel_path, _| visited.contains(rel_path));
-            pruned = entries.len() != before;
+        if *self.walked.get_mut() {
+            let before = self.entries.len();
+            self.entries
+                .retain(|_, entry| std::mem::take(entry.visited.get_mut()));
+            self.dirty |= self.entries.len() != before;
+            *self.walked.get_mut() = false;
         }
-        if !pruned && !self.dirty.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.dirty {
             return;
         }
         let cf = CacheFileRef {
             version: CACHE_VERSION,
-            entries,
-        };
-        let data = match bincode::serialize(&cf) {
-            Ok(data) => data,
-            Err(err) => {
-                eprintln!("Failed to serialize cache: {err}");
-                return;
-            }
+            entries: &self.entries,
         };
         for attempt in 0..100 {
             let name = if attempt == 0 {
@@ -235,7 +188,7 @@ impl FileCache {
                 format!("{CACHE_FILE}.{}.{attempt}.tmp", std::process::id())
             };
             let tmp_path = self.cache_path.with_file_name(name);
-            let mut file = match std::fs::OpenOptions::new()
+            let file = match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp_path)
@@ -250,8 +203,11 @@ impl FileCache {
                     return;
                 }
             };
-            let written = file.write_all(&data);
-            drop(file);
+            let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+            let written = bincode::serialize_into(&mut writer, &cf)
+                .map_err(std::io::Error::other)
+                .and_then(|()| writer.flush());
+            drop(writer);
             let written = written.and_then(|()| std::fs::rename(&tmp_path, &self.cache_path));
             // Cache writes are best-effort (e.g. read-only checkouts).
             if let Err(err) = written {
@@ -262,6 +218,8 @@ impl FileCache {
                         tmp_path.display()
                     );
                 }
+            } else {
+                self.dirty = false;
             }
             return;
         }
@@ -293,16 +251,12 @@ pub(crate) fn cache_timestamp(metadata: &std::fs::Metadata) -> SystemTime {
 }
 
 #[cfg(not(unix))]
-fn content_fingerprint(path: &Path) -> u64 {
+pub(crate) fn content_fingerprint(bytes: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
-    std::fs::read(path)
-        .map(|bytes| {
-            bytes.iter().fold(OFFSET, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
-            })
-        })
-        .unwrap_or_default()
+    bytes.iter().fold(OFFSET, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    })
 }
 
 #[cfg(test)]
@@ -312,6 +266,8 @@ mod tests {
 
     fn update(rel_path: &str, mtime: SystemTime, size: u64) -> CacheUpdate {
         CacheUpdate {
+            #[cfg(not(unix))]
+            content_fingerprint: 0,
             rel_path: rel_path.to_string(),
             mtime,
             size,
@@ -320,6 +276,7 @@ mod tests {
             bundler_groups: Vec::new(),
             bundler_require_all: false,
             storage_services: Vec::new(),
+            rails: Vec::new(),
         }
     }
 
@@ -427,6 +384,8 @@ mod tests {
                 m.insert(
                     "test.rb".to_string(),
                     CacheEntry {
+                        visited: AtomicBool::new(false),
+                        rails: Vec::new(),
                         mtime_secs: 1000000,
                         mtime_nanos: 0,
                         size: 10,
@@ -467,7 +426,7 @@ mod tests {
 
     #[test]
     fn disabled_cache_save_is_noop() {
-        let cache = FileCache::disabled();
+        let mut cache = FileCache::disabled();
         cache.save(); // should not panic or write anything
     }
 
@@ -483,11 +442,17 @@ mod tests {
         }
 
         // A later walk only looks up kept.rb (deleted.rb no longer exists).
-        let cache = FileCache::load(dir.path());
-        let hit = cache
-            .take("kept.rb", mtime, 1, Path::new("kept.rb"))
+        let mut cache = FileCache::load(dir.path());
+        cache.begin_walk();
+        cache
+            .lookup(
+                "kept.rb",
+                mtime,
+                1,
+                #[cfg(not(unix))]
+                0,
+            )
             .unwrap();
-        cache.reinsert("kept.rb".to_string(), hit);
         cache.save();
 
         let cache = FileCache::load(dir.path());
@@ -543,7 +508,7 @@ mod tests {
     #[test]
     fn unmodified_cache_save_is_noop() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = FileCache::load(dir.path());
+        let mut cache = FileCache::load(dir.path());
         cache.save();
         // No cache file created since nothing was put
         assert!(!dir.path().join(CACHE_FILE).exists());
