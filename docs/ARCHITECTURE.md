@@ -44,7 +44,9 @@ flowchart TD
     SCR --> MERGE
 
     MERGE --> LAZY{"Unresolved<br/>gems?"}
-    LAZY -- yes --> MOD["Discover module names<br/>+ vendor/cache file listing"] --> M2["Re-match unresolved"]
+    LAZY -- yes --> MOD["Discover module names<br/>+ vendor/cache file listing"] --> ROOTS{"New require roots?"}
+    ROOTS -- yes --> M1
+    ROOTS -- no --> M2["Re-match unresolved"]
     LAZY -- no --> FIN
     M2 --> FIN["Apply platform filter<br/>+ .unused_gems.yml ignores<br/><i>ignore.rs</i>"]
     FIN --> OUT{"--diff?"}
@@ -148,7 +150,7 @@ classDiagram
 
 ## How a gem gets its status
 
-Evidence sources are tried roughly from cheapest to most expensive. Once a gem is `used`, later stages only add evidence.
+Evidence sources are tried roughly from cheapest to most expensive. If a cached gem adds a more specific require root, the matcher reassigns requires and reapplies independent script and adapter evidence. A gem that loses its only match then gets its own lazy lookup.
 
 ```mermaid
 flowchart TD
@@ -263,7 +265,7 @@ Inside a gem's `lib/`, only these become require roots:
 - folders named after the gem (including hyphen → slash, e.g. `rubocop/performance`),
 - folders with their own `<folder>.rb` that no other Gemfile gem claims.
 
-Other folders are **namespace extensions** whose files are listed individually. This is why `solid_cache`'s `lib/active_support/` never claims `require "active_support"`. A trailing `.rb` on a Ruby require is optional. The most specific declared root wins: `rack/attack/configuration` credits `rack-attack`, not `rack`, when both are declared. The same rule applies to constant paths.
+Other folders are **namespace extensions** whose files are listed individually. This is why `solid_cache`'s `lib/active_support/` never claims `require "active_support"`. A trailing `.rb` is optional for Ruby and YAML require entries. Ruby calls may be bare or use `self` or `Kernel` as the receiver. The most specific declared root wins: `rack/attack/configuration` credits `rack-attack`, not `rack`, when both are declared. The same rule applies to constant paths.
 
 ### Module names
 
@@ -313,7 +315,7 @@ Cache entries hold requires, constants, Bundler groups, storage service names, c
 
 `scripts.rs` scans Rakefiles/`*.rake`, shell scripts, Makefiles, Dockerfiles, Procfiles, CI YAML (including Drone `commands:`) and `mise.toml`/`.mise.toml` tasks (`run` strings or arrays, `[tasks]` shorthand).
 
-Only words in **command position** count — after `bundle exec`, `bin/`, or `&&`/`;`/`|`. Arguments and descriptions never do. Executables map to gems via installed gemspecs, a curated table and `-`/`_` normalisation.
+Only words in **command position** count. The scanner joins continued Docker instructions, distinguishes quoted YAML values from shell lines in block scalars, and extracts shell calls from Ruby-shebang scripts. It follows `bundle exec`, `rdbg --`, `thrust` and literal `sh -c` / `bash -c` scripts without treating ordinary arguments or descriptions as commands. Executables map to gems via installed gemspecs, a curated table and `-`/`_` normalisation.
 
 ## Rails configuration evidence
 

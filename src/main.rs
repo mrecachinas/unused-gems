@@ -434,21 +434,10 @@ fn main() {
         )
     );
 
-    // 4. First pass match on require paths only (no module names yet)
+    // 4. Collect independent evidence before lazy introspection.
     let detailed = baseline.is_none()
         && !cli.sarif
         && (cli.output == "json" || (cli.output == "text" && cli.verbose));
-    let mut results = timed!(
-        "match_gem_usage",
-        matcher::match_subset(
-            &gems,
-            &(0..gems.len()).collect::<Vec<_>>(),
-            &scan_results,
-            detailed
-        )
-    );
-
-    // 4b. Merge adapter evidence from the walk.
     let mut adapter_evidence: Vec<(&str, &str, &str, &str)> = Vec::new();
     for (adapter_map, kind, source) in [
         (&db_adapters, "database", "config/database.yml"),
@@ -469,42 +458,59 @@ fn main() {
     for (gem_name, (driver, source)) in &system_test_gems {
         adapter_evidence.push((gem_name, driver, "system_test", source));
     }
-    for (gem_name, adapter, kind, source) in adapter_evidence {
-        if scan_results.file_is_owned_by(source, gem_name) {
-            continue;
-        }
-        if let Some(result) = results.get_mut(gem_name) {
-            if !detailed {
-                result.status = GemStatus::Used;
+    let match_all = |gems: &[types::GemEntry]| {
+        let mut results = timed!(
+            "match_gem_usage",
+            matcher::match_subset(
+                gems,
+                &(0..gems.len()).collect::<Vec<_>>(),
+                &scan_results,
+                detailed
+            )
+        );
+        for &(gem_name, adapter, kind, source) in &adapter_evidence {
+            if scan_results.file_is_owned_by(source, gem_name) {
                 continue;
             }
-            result.evidence.push(types::Evidence::DatabaseAdapter {
-                adapter: adapter.to_string(),
-                kind: kind.to_string(),
-                source: source.to_string(),
-            });
-            result.files.push(source.to_string());
-            result.status = GemStatus::Used;
+            if let Some(result) = results.get_mut(gem_name) {
+                if !detailed {
+                    result.status = GemStatus::Used;
+                    continue;
+                }
+                result.evidence.push(types::Evidence::DatabaseAdapter {
+                    adapter: adapter.to_string(),
+                    kind: kind.to_string(),
+                    source: source.to_string(),
+                });
+                result.files.push(source.to_string());
+                result.status = GemStatus::Used;
+            }
         }
-    }
 
-    // 5. Merge script/CI evidence before lazy introspection check
-    merge_script_refs(&mut results, &script_refs, &scan_results, detailed);
+        merge_script_refs(&mut results, &script_refs, &scan_results, detailed);
+        results
+    };
+    let mut results = match_all(&gems);
 
-    // 6. Lazy introspection: only resolve module names for gems not yet matched
-    let unresolved: Vec<usize> = gems
-        .iter()
-        .enumerate()
-        .filter(|(_, gem)| {
-            gem.module_names.is_empty()
-                && !results
-                    .get(&gem.name)
-                    .is_some_and(|r| r.status == GemStatus::Used)
-        })
-        .map(|(i, _)| i)
-        .collect();
+    // 5. Each gem is introspected once. A more specific vendor root can
+    // displace a previous winner, which then needs its own lazy lookup.
+    loop {
+        let unresolved: Vec<usize> = gems
+            .iter()
+            .enumerate()
+            .filter(|(_, gem)| {
+                gem.module_names.is_empty()
+                    && !results
+                        .get(&gem.name)
+                        .is_some_and(|r| r.status == GemStatus::Used)
+            })
+            .map(|(i, _)| i)
+            .collect();
 
-    if !unresolved.is_empty() {
+        if unresolved.is_empty() {
+            break;
+        }
+        let mut roots_changed = false;
         timed!("lazy_introspect_modules", {
             let module_results: Vec<(usize, Vec<String>, Vec<String>)> = unresolved
                 .par_iter()
@@ -541,21 +547,24 @@ fn main() {
                 for path in vendor_paths {
                     if !gems[i].require_paths.contains(&path) {
                         gems[i].require_paths.push(path);
+                        roots_changed = true;
                     }
                 }
             }
         });
-        // Re-match only unresolved gems with module names
+        if roots_changed {
+            results = match_all(&gems);
+            continue;
+        }
         timed!("rematch_unresolved", {
-            let updated = matcher::match_subset(&gems, &unresolved, &scan_results, detailed);
-            for (name, new_result) in updated {
-                if let Some(existing) = results.get(&name) {
-                    if existing.status != GemStatus::Used {
-                        results.insert(name, new_result);
-                    }
-                }
-            }
+            results.extend(matcher::match_subset(
+                &gems,
+                &unresolved,
+                &scan_results,
+                detailed,
+            ));
         });
+        break;
     }
 
     if !cli.quiet {

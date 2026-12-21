@@ -241,6 +241,12 @@ fn bundler_explicit_groups_match_regex() {
 }
 
 #[test]
+fn require_accepts_literal_receivers_only() {
+    let result = scan("self.require 'widget'\n::Kernel.require('real')\nmyself.require 'other'\n@self.require 'ivar'\nobj.self.require 'method'\nOtherKernel.require 'fake'\nBundler.require 'test'\n");
+    assert_eq!(sorted(result.requires.into_keys()), ["real", "widget"]);
+}
+
+#[test]
 fn group_literals_are_not_direct_requires() {
     let result = scan(
         "Bundler.require('widget', *[:test, \"ci\"], *%i[assets])\nKernel.require 'real.rb'\n",

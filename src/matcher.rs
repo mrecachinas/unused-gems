@@ -93,7 +93,7 @@ impl<'a> MatchIndexes<'a> {
             .collect();
         let mut prefix_map: HashMap<&str, Vec<(&str, &HashSet<String>)>> = HashMap::new();
         for (req_name, files) in &scan_results.requires {
-            if let Some(root) = longest_root(req_name, "/", &roots) {
+            if let Some(root) = longest_root(require_root(req_name), "/", &roots) {
                 prefix_map
                     .entry(root)
                     .or_default()

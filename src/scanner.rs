@@ -2094,6 +2094,22 @@ fn scan_bundler_require(
     scan_bundler_require_filtered(bytes, &mask, bundler_groups, bundler_require_all);
 }
 
+fn require_receiver(prefix: &[u8]) -> bool {
+    let Some(receiver) = prefix.strip_suffix(b".") else {
+        return prefix.last().is_none_or(|&b| !is_word_char(b));
+    };
+    let Some(before) = receiver
+        .strip_suffix(b"self")
+        .or_else(|| receiver.strip_suffix(b"::Kernel"))
+        .or_else(|| receiver.strip_suffix(b"Kernel"))
+    else {
+        return false;
+    };
+    before
+        .last()
+        .is_none_or(|&b| !is_word_char(b) && !matches!(b, b'.' | b':' | b'@' | b'$'))
+}
+
 /// Filtered wrappers that skip matches in commented/string/heredoc regions
 /// using a precomputed `mask`. For non-Ruby files the caller still passes a
 /// mask built with appropriate `LineCommentKind` so YAML `#` comments etc.
@@ -2106,10 +2122,7 @@ fn scan_requires_filtered(bytes: &[u8], mask: &[u8], results: &mut Vec<String>) 
             pos = abs + 1;
             continue;
         }
-        if abs > 0
-            && (is_word_char(bytes[abs - 1])
-                || (bytes[abs - 1] == b'.' && !bytes[..abs].ends_with(b"Kernel.")))
-        {
+        if !require_receiver(&bytes[..abs]) {
             pos = abs + 1;
             continue;
         }
@@ -3566,7 +3579,7 @@ fn is_scannable(_path: &str, full_path: &Path) -> bool {
     false
 }
 
-fn has_ruby_shebang(bytes: &[u8]) -> bool {
+pub(crate) fn has_ruby_shebang(bytes: &[u8]) -> bool {
     let prefix = &bytes[..bytes.len().min(64)];
     let end = memchr::memchr(b'\n', prefix).unwrap_or(prefix.len());
     prefix.starts_with(b"#!") && prefix[..end].windows(4).any(|w| w == b"ruby")

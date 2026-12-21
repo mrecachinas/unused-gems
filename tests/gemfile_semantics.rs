@@ -225,6 +225,81 @@ fn relative_path(path: &str) -> String {
 }
 
 #[test]
+fn yaml_require_suffixes_match_declarations() {
+    for config in [".rubocop.yml", ".standard.yml"] {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("Gemfile"),
+            "gem 'widget', require: 'widget.rb'\n",
+        );
+        write(&dir.path().join(config), "require: widget.rb\n");
+        let results = run_json(dir.path(), &[]);
+        assert_eq!(results["widget"]["status"], "used", "{config}");
+        assert_eq!(results["widget"]["files"][0], config);
+    }
+}
+
+#[test]
+fn cached_extension_replaces_broad_match_but_not_independent_evidence() {
+    fn archive(path: &str, contents: &[u8]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, path, contents).unwrap();
+        tar.into_inner().unwrap()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("Gemfile"),
+        "gem 'omniauth'\ngem 'custom-login'\n",
+    );
+    write(
+        &root.join("app.rb"),
+        "require 'omniauth/strategies/custom'\n",
+    );
+    write(&root.join(".bundle/config"), "BUNDLE_PATH: vendor/bundle\n");
+    std::fs::create_dir_all(root.join("vendor/bundle/gems")).unwrap();
+    std::fs::create_dir_all(root.join("vendor/cache")).unwrap();
+    let data = archive("lib/omniauth/strategies/custom.rb", b"");
+    let mut gz = flate2::read::GzEncoder::new(data.as_slice(), flate2::Compression::fast());
+    let mut compressed = Vec::new();
+    std::io::Read::read_to_end(&mut gz, &mut compressed).unwrap();
+    std::fs::write(
+        root.join("vendor/cache/custom-login-1.0.gem"),
+        archive("data.tar.gz", &compressed),
+    )
+    .unwrap();
+
+    let results = run_json(root, &[]);
+    assert_eq!(results["custom-login"]["status"], "used");
+    assert_eq!(results["omniauth"]["status"], "unused");
+    let status = Command::new(env!("CARGO_BIN_EXE_unused-gems"))
+        .arg(root)
+        .output()
+        .unwrap()
+        .status;
+    assert_eq!(status.code(), Some(1));
+    write(
+        &root.join("app.rb"),
+        "require 'omniauth/strategies/custom'\nOmniAuth.config\n",
+    );
+    let results = run_json(root, &[]);
+    assert_eq!(results["omniauth"]["evidence"][0]["type"], "module");
+    write(&root.join("bin/setup"), "bundle exec omniauth\n");
+    write(
+        &root.join("config/database.yml"),
+        "test:\n  adapter: omniauth\n",
+    );
+    let results = run_json(root, &[]);
+    let evidence = results["omniauth"]["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence.iter().any(|e| e["type"] == "script"));
+    assert!(evidence.iter().any(|e| e["type"] == "database_adapter"));
+}
+
+#[test]
 fn configured_bundle_does_not_supply_its_own_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
