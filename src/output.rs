@@ -163,15 +163,15 @@ pub fn print_results_text(
 }
 
 #[derive(serde::Serialize)]
-struct JsonGemRecord {
-    name: String,
-    status: String,
-    groups: Vec<String>,
-    require_paths: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    files: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    evidence: Vec<Evidence>,
+struct JsonGemRecord<'a> {
+    name: &'a str,
+    status: GemStatus,
+    groups: &'a [String],
+    require_paths: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    files: &'a [String],
+    #[serde(skip_serializing_if = "<[Evidence]>::is_empty")]
+    evidence: &'a [Evidence],
     #[serde(skip_serializing_if = "Option::is_none")]
     transitive_dep_count: Option<usize>,
 }
@@ -192,24 +192,37 @@ pub fn print_results_json(
             };
 
             JsonGemRecord {
-                name: name.clone(),
-                status: info.status.to_string(),
-                groups: info.gem.groups.clone(),
-                require_paths: info.gem.require_paths.clone(),
-                files: info.files.clone(),
-                evidence: info.evidence.clone(),
+                name,
+                status: info.status,
+                groups: &info.gem.groups,
+                require_paths: &info.gem.require_paths,
+                files: &info.files,
+                evidence: &info.evidence,
                 transitive_dep_count: transitive,
             }
         })
         .collect();
 
-    records.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let envelope = serde_json::json!({
-        "schema_version": "1",
-        "results": records,
-    });
-    println!("{}", serde_json::to_string_pretty(&envelope).unwrap());
+    records.sort_by_key(|record| record.name);
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        schema_version: &'static str,
+        results: Vec<JsonGemRecord<'a>>,
+    }
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let envelope = Envelope {
+        schema_version: "1",
+        results: records,
+    };
+    let written = serde_json::to_writer_pretty(&mut out, &envelope)
+        .map_err(std::io::Error::from)
+        .and_then(|()| writeln!(out))
+        .and_then(|()| out.flush());
+    if let Err(error) = written {
+        eprintln!("Error: cannot write JSON output: {error}");
+        std::process::exit(2);
+    }
 
     results
         .values()
@@ -502,6 +515,8 @@ mod tests {
             ("Gemfile".to_string(), Some(3))
         );
         result.gem.declarations.push(crate::types::GemDeclaration {
+            require_paths: Vec::new(),
+            source: None,
             groups: vec!["default".to_string()],
             platforms: Vec::new(),
             autorequire: true,

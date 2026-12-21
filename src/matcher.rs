@@ -1,22 +1,32 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::types::{Evidence, GemEntry, GemResult, GemStatus, ScanResults};
 
 /// Source module candidate: (original module name, files referencing it).
-type ModuleEntry<'a> = (&'a str, &'a HashSet<String>);
+type ModuleEntry<'a> = (&'a str, &'a HashSet<Arc<str>>);
+
+fn require_root(path: &str) -> &str {
+    path.strip_suffix(".rb").unwrap_or(path)
+}
+
+fn longest_root<'a>(
+    name: &'a str,
+    separator: &str,
+    roots: &HashSet<impl std::borrow::Borrow<str> + Eq + std::hash::Hash>,
+) -> Option<&'a str> {
+    std::iter::once(name)
+        .chain(name.rmatch_indices(separator).map(|(i, _)| &name[..i]))
+        .find(|part| roots.contains(*part))
+}
 
 /// Shared indexes built once from scan results and reused across all gem matching.
 struct MatchIndexes<'a> {
     scan_results: &'a ScanResults,
-    requires: &'a HashMap<String, HashSet<String>>,
     prefix_map: HashMap<&'a str, Vec<(&'a str, &'a HashSet<String>)>>,
-    declared_require_paths: HashSet<&'a str>,
-    /// Source modules keyed by the ASCII-lowercased top "::" segment. Only
-    /// populated for top segments that some gem's module pattern can match, so
-    /// a first pass without module patterns never walks the module map.
-    modules_by_top: HashMap<String, Vec<ModuleEntry<'a>>>,
+    modules_by_root: HashMap<String, Vec<ModuleEntry<'a>>>,
     bundler_groups: &'a HashSet<String>,
     bundler_require_all: bool,
 }
@@ -29,49 +39,66 @@ fn lower_top_segment(name: &str) -> String {
 /// (lowercased) top segment. Lowercases into a stack buffer so the common
 /// non-matching module costs one hash lookup and no allocation.
 fn index_modules<'a>(
-    modules: &'a HashMap<String, HashSet<String>>,
+    modules: &'a HashMap<String, HashSet<Arc<str>>>,
     wanted: HashSet<String>,
+    gems: &[GemEntry],
 ) -> HashMap<String, Vec<ModuleEntry<'a>>> {
     const BUF_LEN: usize = 128;
     if wanted.is_empty() {
         return HashMap::new();
     }
+    // Already-resolved gems still own their namespaces during lazy rematching.
+    let roots: HashSet<_> = gems
+        .iter()
+        .flat_map(|gem| {
+            crate::introspect::own_module_forms(&gem.name)
+                .into_iter()
+                .chain(gem.module_names.iter().cloned())
+        })
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
     let max_len = wanted.iter().map(String::len).max().unwrap_or(0);
     let hits: Vec<(&String, ModuleEntry<'a>)> = modules
         .par_iter()
         .filter_map(|(name, files)| {
             let top = name.split("::").next().unwrap_or(name);
-            if top.len() > max_len || top.len() > BUF_LEN {
+            if top.len() > max_len {
                 return None;
             }
             let mut buf = [0u8; BUF_LEN];
-            let lowered = &mut buf[..top.len()];
-            lowered.copy_from_slice(top.as_bytes());
-            lowered.make_ascii_lowercase();
-            let key = std::str::from_utf8(lowered).ok()?;
-            wanted
-                .get(key)
-                .map(|wanted_key| (wanted_key, (name.as_str(), files)))
+            if let Some(lowered) = buf.get_mut(..top.len()) {
+                lowered.copy_from_slice(top.as_bytes());
+                lowered.make_ascii_lowercase();
+                wanted.get(std::str::from_utf8(lowered).ok()?)?;
+            } else {
+                wanted.get(&top.to_ascii_lowercase())?;
+            }
+            let lowered = name.to_ascii_lowercase();
+            let root = longest_root(&lowered, "::", &roots)?;
+            Some((roots.get(root)?, (name.as_str(), files)))
         })
         .collect();
-    let mut by_top: HashMap<String, Vec<ModuleEntry<'a>>> = HashMap::new();
+    let mut by_root: HashMap<String, Vec<ModuleEntry<'a>>> = HashMap::new();
     for (key, entry) in hits {
-        by_top.entry(key.clone()).or_default().push(entry);
+        by_root.entry(key.clone()).or_default().push(entry);
     }
-    by_top
+    by_root
 }
 
 impl<'a> MatchIndexes<'a> {
     fn build(gems: &'a [GemEntry], indices: &[usize], scan_results: &'a ScanResults) -> Self {
-        let requires = &scan_results.requires;
-
+        let roots: HashSet<_> = gems
+            .iter()
+            .flat_map(|gem| gem.require_paths.iter().map(|p| require_root(p)))
+            .collect();
         let mut prefix_map: HashMap<&str, Vec<(&str, &HashSet<String>)>> = HashMap::new();
-        for (req_name, files) in requires {
-            let top_segment = req_name.split('/').next().unwrap_or(req_name);
-            prefix_map
-                .entry(top_segment)
-                .or_default()
-                .push((req_name.as_str(), files));
+        for (req_name, files) in &scan_results.requires {
+            if let Some(root) = longest_root(require_root(req_name), "/", &roots) {
+                prefix_map
+                    .entry(root)
+                    .or_default()
+                    .push((req_name.as_str(), files));
+            }
         }
 
         let wanted_tops: HashSet<String> = indices
@@ -82,84 +109,46 @@ impl<'a> MatchIndexes<'a> {
 
         MatchIndexes {
             scan_results,
-            requires,
             prefix_map,
-            declared_require_paths: gems
-                .iter()
-                .flat_map(|gem| gem.require_paths.iter().map(String::as_str))
-                .collect(),
-            modules_by_top: index_modules(&scan_results.modules, wanted_tops),
+            modules_by_root: index_modules(&scan_results.modules, wanted_tops, gems),
             bundler_groups: &scan_results.bundler_groups,
             bundler_require_all: scan_results.bundler_require_all,
         }
     }
 }
 
-/// Per-gem precomputed lowercased forms used during matching.
-struct GemMeta {
-    name_lower: String,
-    simple: String,
-    segments_lower: Vec<String>,
-}
-
-impl GemMeta {
-    fn for_gem(gem: &GemEntry) -> Self {
-        let name_lower = gem.name.to_lowercase();
-        let simple = gem.name.replace(['-', '_'], "").to_lowercase();
-        let segments_lower = gem.name.split('-').map(|s| s.to_lowercase()).collect();
-        GemMeta {
-            name_lower,
-            simple,
-            segments_lower,
-        }
-    }
-}
-
 /// Build a single GemResult for one gem entry against the shared indexes.
-fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes<'_>) -> GemResult {
-    let mut found_files: HashSet<String> = HashSet::new();
+fn build_gem_result(gem_entry: &GemEntry, indexes: &MatchIndexes<'_>, detailed: bool) -> GemResult {
+    let mut found_files: HashSet<&str> = HashSet::new();
     let mut evidence: Vec<Evidence> = Vec::new();
-    let external_file =
-        |file: &&String| !indexes.scan_results.file_is_owned_by(file, &gem_entry.name);
+    let used = || GemResult {
+        status: GemStatus::Used,
+        files: Vec::new(),
+        evidence: Vec::new(),
+        gem: gem_entry.clone(),
+    };
 
     // Check each require path for this gem
     for req_path in &gem_entry.require_paths {
-        if let Some(files) = indexes.requires.get(req_path) {
-            for f in files.iter().filter(external_file) {
-                evidence.push(Evidence::Require {
-                    path: req_path.clone(),
-                    file: f.clone(),
-                });
-                found_files.insert(f.clone());
-            }
-        }
-
-        // Check sub-requires via prefix map
-        let top = req_path.split('/').next().unwrap_or(req_path);
-        if let Some(entries) = indexes.prefix_map.get(top) {
-            let prefix = format!("{}/", req_path);
+        if let Some(entries) = indexes.prefix_map.get(require_root(req_path)) {
             for (req_name, files) in entries {
-                if req_name.starts_with(&prefix) {
-                    if *req_name != req_path && indexes.declared_require_paths.contains(*req_name) {
-                        continue;
+                for f in files
+                    .iter()
+                    .filter(|f| !indexes.scan_results.file_is_owned_by(f, &gem_entry.name))
+                {
+                    if !detailed {
+                        return used();
                     }
-                    for f in files.iter().filter(external_file) {
-                        evidence.push(Evidence::Require {
-                            path: req_name.to_string(),
-                            file: f.clone(),
-                        });
-                        found_files.insert(f.clone());
-                    }
+                    evidence.push(Evidence::Require {
+                        path: req_name.to_string(),
+                        file: f.clone(),
+                    });
+                    found_files.insert(f);
                 }
             }
         }
     }
 
-    // Check module/class name references against pre-lowercased source modules.
-    // Use the modules-by-top-segment index to limit work to candidates that share
-    // the pattern's lowercased top segment. Note: `mod_down` may itself be a
-    // multi-segment name (e.g. "aws::s3"), so we look up by ITS top segment,
-    // then match the full pattern below.
     for mod_pattern in &gem_entry.module_names {
         let mod_down = mod_pattern.to_ascii_lowercase();
         // Skip very short module names that cause false positives (e.g., "Cli", "Api")
@@ -167,38 +156,36 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
         // its de-punctuated form, or any of its hyphen segments (>= 2 chars).
         // This lets `Pry` match `pry-rails` / `pry-byebug` / `pry-rescue`.
         if mod_down.len() < 4
-            && mod_down != meta.simple
-            && mod_down != meta.name_lower
-            && !(mod_down.len() >= 2 && meta.segments_lower.iter().any(|s| s == &mod_down))
+            && !gem_entry.name.eq_ignore_ascii_case(&mod_down)
+            && !gem_entry
+                .name
+                .replace(['-', '_'], "")
+                .eq_ignore_ascii_case(&mod_down)
+            && !(mod_down.len() >= 2
+                && gem_entry
+                    .name
+                    .split('-')
+                    .any(|s| s.eq_ignore_ascii_case(&mod_down)))
         {
             continue;
         }
 
-        let mod_top = mod_down.split("::").next().unwrap_or(&mod_down);
-        let Some(entries) = indexes.modules_by_top.get(mod_top) else {
+        let Some(entries) = indexes.modules_by_root.get(&mod_down) else {
             continue;
         };
-        let mod_len = mod_down.len();
-        let mod_bytes = mod_down.as_bytes();
         for (original_name, files) in entries {
-            // Match either an exact module name or a `mod_down::...` descendant
-            // (ASCII case-insensitive), without allocating per candidate.
-            let nb = original_name.as_bytes();
-            let matches = if nb.len() == mod_len {
-                nb.eq_ignore_ascii_case(mod_bytes)
-            } else if nb.len() > mod_len + 2 && nb[..mod_len].eq_ignore_ascii_case(mod_bytes) {
-                nb[mod_len] == b':' && nb[mod_len + 1] == b':'
-            } else {
-                false
-            };
-            if matches {
-                for f in files.iter().filter(external_file) {
-                    evidence.push(Evidence::Module {
-                        name: original_name.to_string(),
-                        file: f.clone(),
-                    });
-                    found_files.insert(f.clone());
+            for f in files
+                .iter()
+                .filter(|f| !indexes.scan_results.file_is_owned_by(f, &gem_entry.name))
+            {
+                if !detailed {
+                    return used();
                 }
+                evidence.push(Evidence::Module {
+                    name: original_name.to_string(),
+                    file: f.to_string(),
+                });
+                found_files.insert(f);
             }
         }
     }
@@ -218,7 +205,7 @@ fn build_gem_result(gem_entry: &GemEntry, meta: &GemMeta, indexes: &MatchIndexes
         GemStatus::Unused
     };
 
-    let mut files: Vec<String> = found_files.into_iter().collect();
+    let mut files: Vec<String> = found_files.into_iter().map(str::to_owned).collect();
     files.sort();
 
     evidence.sort();
@@ -239,23 +226,24 @@ pub fn match_gem_subset(
     indices: &[usize],
     scan_results: &ScanResults,
 ) -> HashMap<String, GemResult> {
-    let indexes = MatchIndexes::build(gems, indices, scan_results);
+    match_subset(gems, indices, scan_results, true)
+}
 
-    // Precompute per-gem lowercased forms once (avoids repeated allocations
-    // inside the parallel match loop and per inner pattern iteration).
-    let metas: Vec<GemMeta> = indices
-        .iter()
-        .map(|&i| GemMeta::for_gem(&gems[i]))
-        .collect();
+pub fn match_subset(
+    gems: &[GemEntry],
+    indices: &[usize],
+    scan_results: &ScanResults,
+    detailed: bool,
+) -> HashMap<String, GemResult> {
+    let indexes = MatchIndexes::build(gems, indices, scan_results);
 
     indices
         .par_iter()
-        .zip(metas.par_iter())
-        .map(|(&i, meta)| {
+        .map(|&i| {
             let gem_entry = &gems[i];
             (
                 gem_entry.name.clone(),
-                build_gem_result(gem_entry, meta, &indexes),
+                build_gem_result(gem_entry, &indexes, detailed),
             )
         })
         .collect()
@@ -294,14 +282,16 @@ mod tests {
                 .or_default()
                 .insert(file.to_string());
         }
-        let mut mod_map: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut mod_map: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
         for (name, file) in modules {
             mod_map
                 .entry(name.to_string())
                 .or_default()
-                .insert(file.to_string());
+                .insert(Arc::from(*file));
         }
         ScanResults {
+            config_files: HashMap::new(),
+            rails: Vec::new(),
             file_owners: HashMap::new(),
             requires: req_map,
             modules: mod_map,
@@ -512,7 +502,7 @@ mod tests {
         let gems = vec![gem("failbot", &["failbot"], &[])];
         let scan = scan(&[], &[("Failbot", "a.rb"), ("Other::Thing", "b.rb")]);
         let indexes = MatchIndexes::build(&gems, &[0], &scan);
-        assert!(indexes.modules_by_top.is_empty());
+        assert!(indexes.modules_by_root.is_empty());
     }
 
     #[test]
@@ -523,9 +513,9 @@ mod tests {
             &[("Graphql::Batch::Loader", "a.rb"), ("Other::Thing", "b.rb")],
         );
         let indexes = MatchIndexes::build(&gems, &[0], &scan);
-        assert_eq!(indexes.modules_by_top.len(), 1);
+        assert_eq!(indexes.modules_by_root.len(), 1);
         assert_eq!(
-            indexes.modules_by_top["graphql"],
+            indexes.modules_by_root["graphql::batch"],
             vec![(
                 "Graphql::Batch::Loader",
                 &scan.modules["Graphql::Batch::Loader"]

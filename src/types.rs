@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub struct GemEntry {
@@ -47,6 +48,8 @@ impl InstallCondition {
 /// One `gem`/`gemspec` declaration, mirroring a single `Bundler::Dependency`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GemDeclaration {
+    pub require_paths: Vec<String>,
+    pub source: Option<GemSource>,
     pub groups: Vec<String>,
     pub platforms: Vec<String>,
     /// False for `require: false`, `require: nil` and `require: []`.
@@ -95,6 +98,13 @@ impl GemEntry {
             return;
         }
         self.declarations.retain(|d| d.applies_to_platform(tokens));
+        self.require_paths.clear();
+        for path in self.declarations.iter().flat_map(|d| &d.require_paths) {
+            if !self.require_paths.contains(path) {
+                self.require_paths.push(path.clone());
+            }
+        }
+        self.source = self.declarations.iter().find_map(|d| d.source.clone());
         self.refresh_aggregates();
     }
 
@@ -149,17 +159,27 @@ pub struct FileResult {
     pub bundler_require_all: bool,
     /// Active Storage services selected by config settings or attachment declarations.
     pub storage_services: Vec<String>,
+    pub rails: Vec<RailsFact>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum RailsFact {
+    CacheStore(String),
+    Driver(String),
 }
 
 #[derive(Debug, Default)]
 pub struct ScanResults {
     pub requires: HashMap<String, HashSet<String>>,
-    pub modules: HashMap<String, HashSet<String>>,
+    pub modules: HashMap<String, HashSet<Arc<str>>>,
     pub file_owners: HashMap<String, Vec<String>>,
     pub bundler_groups: HashSet<String>,
     pub bundler_require_all: bool,
-    /// Script file contents collected during the walk: (rel_path, content_bytes)
-    pub script_files: Vec<(String, Vec<u8>)>,
+    /// Unique command words collected during the walk, before gem resolution.
+    pub script_files: Vec<(String, Vec<String>)>,
+    pub rails: Vec<(String, RailsFact)>,
+    /// Rails YAML is parsed with project-specific overrides, never stored on disk.
+    pub config_files: HashMap<String, String>,
     /// Active Storage services selected by config settings or attachment declarations.
     pub storage_services: HashSet<String>,
 }

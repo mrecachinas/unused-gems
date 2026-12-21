@@ -29,12 +29,12 @@ flowchart TD
     J1 --> IDX["Find gem paths +<br/>build gem index<br/><i>introspect.rs</i>"]
     J1 --> VC["Index vendor/cache<br/>.gem files"]
     J1 --> SCAN["Walk & scan source tree<br/><i>scanner.rs</i>"]
-    J1 --> CFG["database.yml / cable.yml /<br/>cache store config<br/><i>adapters.rs</i>"]
+    SCAN --> CFG["Resolve database, cable, cache<br/>and system test drivers"]
 
     SCAN --> ST["Resolve storage.yml services<br/>(incl. Mirror recursion)"]
     IDX --> J2{{"rayon::join"}}
     SCAN --> J2
-    J2 --> SCR["Scan scripts & CI<br/><i>scripts.rs</i>"]
+    J2 --> SCR["Resolve command words<br/><i>scripts.rs</i>"]
     J2 --> RP["Resolve require paths<br/>(parallel per gem)"]
 
     RP --> M1["Match requires<br/><i>matcher.rs</i>"]
@@ -44,7 +44,9 @@ flowchart TD
     SCR --> MERGE
 
     MERGE --> LAZY{"Unresolved<br/>gems?"}
-    LAZY -- yes --> MOD["Discover module names<br/>+ vendor/cache file listing"] --> M2["Re-match unresolved"]
+    LAZY -- yes --> MOD["Discover module names<br/>+ vendor/cache file listing"] --> ROOTS{"New require roots?"}
+    ROOTS -- yes --> M1
+    ROOTS -- no --> M2["Re-match unresolved"]
     LAZY -- no --> FIN
     M2 --> FIN["Apply platform filter<br/>+ .unused_gems.yml ignores<br/><i>ignore.rs</i>"]
     FIN --> OUT{"--diff?"}
@@ -106,6 +108,8 @@ classDiagram
         module_names
     }
     class GemDeclaration {
+        source
+        require_paths
         groups
         platforms
         autorequire
@@ -119,6 +123,8 @@ classDiagram
         bundler_groups
         bundler_require_all
         script_files
+        config_files
+        rails
         storage_services
     }
     class GemResult {
@@ -144,7 +150,7 @@ classDiagram
 
 ## How a gem gets its status
 
-Evidence sources are tried roughly from cheapest to most expensive. Once a gem is `used`, later stages only add evidence.
+Evidence sources are tried roughly from cheapest to most expensive. If a cached gem adds a more specific require root, the matcher reassigns requires and reapplies independent script and adapter evidence. A gem that loses its only match then gets its own lazy lookup.
 
 ```mermaid
 flowchart TD
@@ -170,7 +176,7 @@ flowchart TD
 
 ### Bundler.require
 
-`Bundler.require` accepts explicit symbol or string group names, including multiline parenthesized calls; only arguments inside the call count. When `Bundler.require(*Rails.groups)` is detected, only `:default` gems are considered auto-required unless `--rails-env` activates more groups. Dev/test-only gems with no direct reference are therefore reported as `unused` by default.
+`Bundler.require` accepts explicit symbol or string group names, including literal array splats and multiline parenthesized calls. These names are not file requires. Calls inside a local path gem do not activate groups for the host application. When `Bundler.require(*Rails.groups)` is detected, only `:default` gems are considered auto-required unless `--rails-env` activates more groups. Dev/test-only gems with no direct reference are therefore reported as `unused` by default.
 
 A gem is auto-required when **any** of its declarations:
 
@@ -196,6 +202,7 @@ flowchart LR
 - An existing `Gemfile` wins over `gems.rb`, even if it is invalid.
 - Every analyzed Gemfile (including `eval_gemfile` targets) must be a readable regular file with valid Ruby syntax, otherwise the run exits `2`. `--allow-missing-gemfile` does not suppress this.
 - Lockfiles of Gemfiles that are not analyzed are ignored.
+- With repeated `--gemfile`, each manifest selects its own installed and cached artifacts from a shared directory listing. Their require paths, constants and executables contribute to one result per gem name. The source tree is scanned once.
 
 ### Declarations
 
@@ -229,7 +236,7 @@ For path gems inside the scanned tree, files under the gem's own directory do no
 
 ```mermaid
 flowchart TD
-    A["BUNDLE_PATH from .bundle/config<br/>(ruby/API of active Ruby, else newest)"] --> B
+    A["BUNDLE_PATH from .bundle/config or environment<br/>(ruby/API of active Ruby, else newest)"] --> B
     B["GEM_PATH + GEM_HOME"] --> C
     C["Version-manager probes:<br/>rbenv · rvm · mise · asdf · chruby · ruby on PATH<br/>→ PREFIX/lib/ruby/gems/API + ~/.gem/ruby/API"] --> D
     D["gem environment gempath<br/>(run in project dir, last resort)"]
@@ -258,7 +265,7 @@ Inside a gem's `lib/`, only these become require roots:
 - folders named after the gem (including hyphen → slash, e.g. `rubocop/performance`),
 - folders with their own `<folder>.rb` that no other Gemfile gem claims.
 
-Other folders are **namespace extensions** whose files are listed individually. This is why `solid_cache`'s `lib/active_support/` never claims `require "active_support"`.
+Other folders are **namespace extensions** whose files are listed individually. This is why `solid_cache`'s `lib/active_support/` never claims `require "active_support"`. A trailing `.rb` is optional for Ruby and YAML require entries. Ruby calls may be bare or use `self` or `Kernel` as the receiver. The most specific declared root wins: `rack/attack/configuration` credits `rack-attack`, not `rack`, when both are declared. The same rule applies to constant paths.
 
 ### Module names
 
@@ -276,11 +283,11 @@ Module names are the union of:
 
 - Parallel walk via the `ignore` crate; generated sources are scanned even when gitignored.
 - Symlinks are followed; loops are skipped.
-- `--skip-dirs` entries match directory names, or root-relative paths when they contain a separator (`app/legacy`).
+- `--skip-dirs` entries match directory names, or root-relative paths when they contain a separator (`app/legacy`). This includes Rails configuration. The walker excludes installation directories under the configured bundle path, and reports unreadable sources on stderr.
 
 ### Byte scanners
 
-No per-file regex: scanners use `memchr::memmem::Finder` (SIMD) and per-file dedup over borrowed `&[u8]` before touching shared maps. Lexer memo caches keep malformed input linear.
+Scanners use `memchr::memmem::Finder` (SIMD) and per-file dedup over borrowed `&[u8]` before touching shared maps. Heredoc terminators are indexed once per file on demand, with separate lookups for plain and indentation-tolerant delimiters. Prism disambiguates potential plain heredocs from appends to local variables.
 
 What is ignored:
 
@@ -295,20 +302,20 @@ What is ignored:
 
 ```mermaid
 flowchart LR
-    F[file] --> K{"mtime (ns) + size<br/>match cache?"}
+    F[file] --> K{"timestamp + size<br/>match cache?"}
     K -- yes --> HIT["reuse cached facts"]
     K -- no --> SC["scan bytes"] --> UP["store entry"]
     HIT & UP --> R[ScanResults]
     UP --> SAVE["save: prune unvisited entries,<br/>write temp file + rename"]
 ```
 
-Each entry holds everything a file contributes (requires, constants, Bundler groups, storage service names). Bump `CACHE_VERSION` in `cache.rs` whenever entry contents change. Source files are never re-read outside the walker: new per-file facts must be collected in `scan_file_bytes_with` and exposed through `FileResult`/`ScanResults`.
+Cache entries hold requires, constants, Bundler groups, storage service names, cache stores and system test drivers. Validation uses change time and size on Unix, modification time, size and a content fingerprint elsewhere. Workers borrow immutable entries and mark visits with an atomic flag. Bump `CACHE_VERSION` in `cache.rs` whenever entry contents change. Collect new per-file facts in `scan_file_bytes_with` and expose them through `FileResult`/`ScanResults`. The walker also collects Rails YAML and script command words on each run; raw configuration and script bodies are not persisted in the cache.
 
 ## Script and CI detection
 
 `scripts.rs` scans Rakefiles/`*.rake`, shell scripts, Makefiles, Dockerfiles, Procfiles, CI YAML (including Drone `commands:`) and `mise.toml`/`.mise.toml` tasks (`run` strings or arrays, `[tasks]` shorthand).
 
-Only words in **command position** count — after `bundle exec`, `bin/`, or `&&`/`;`/`|`. Arguments and descriptions never do. Executables map to gems via installed gemspecs, a curated table and `-`/`_` normalisation.
+Only words in **command position** count. The scanner joins continued Docker instructions, distinguishes quoted YAML values from shell lines in block scalars, and extracts shell calls from Ruby-shebang scripts. It follows `bundle exec`, `rdbg --`, `thrust` and literal `sh -c` / `bash -c` scripts without treating ordinary arguments or descriptions as commands. Executables map to gems via installed gemspecs, a curated table and `-`/`_` normalisation.
 
 ## Rails configuration evidence
 
@@ -362,7 +369,8 @@ There are no custom error types. Missing gems, bad caches and malformed config a
 - **SIMD byte scanners** (`memchr`) instead of regex in hot paths; allocation-free extension and comment checks.
 - **rayon** for concurrent stages (`rayon::join`) and per-gem work (`par_iter`).
 - **Lazy introspection**: module discovery and vendor/cache listing run only for still-unresolved gems.
-- **Bincode file cache** keyed by mtime + size.
+- **Shared paths**: each file's constant references share one `Arc<str>` through matching.
+- **Output-aware matching**: JSON and verbose text collect full evidence. Other modes can stop at the first matching external reference. JSON records borrow the results and stream to buffered stdout. Diff baselines skip evidence while deserializing.
 
 The benchmark suite in `benches/` covers cold and warm end-to-end runs, source-tree scaling, comment/heredoc-heavy Ruby and gitignored generated sources:
 
@@ -373,6 +381,39 @@ cargo bench -- --baseline main   # after a change
 ```
 
 The end-to-end benchmark runs the binary from `UNUSED_GEMS_BIN` when set; otherwise it looks in `$CARGO_TARGET_DIR/release` or `<manifest>/target/release`, with the platform's executable suffix. Set `UNUSED_GEMS_BIN` for other profiles, cross-compilation, or target directories configured only through Cargo config files.
+
+For a paired comparison on macOS or Linux, save the original release binary **before** changing the code. Use Python 3.8+ and `/usr/bin/time` (GNU time on Linux):
+
+```bash
+cargo build --locked --release
+cp target/release/unused-gems target/unused-gems-before
+# Make the changes, then rebuild.
+cargo build --locked --release
+python3 benches/compare.py --runs 7 target/unused-gems-before target/release/unused-gems
+```
+
+The CSV reports median elapsed milliseconds (including process startup), peak resident memory in MiB, Gemfile parsing time and one workload-specific stage. Both binaries use the same generated files, four workers and one untimed warm-up per workload. `text-cold` bypasses the application cache, not the OS filesystem cache. `cache-fill` starts with no cache file on every run. Warm cases prime a separate cache for each binary. Fixtures include 80,000 constant references, distinct Ruby append operands, a large JSON baseline, script-heavy directories, shared require prefixes and two Gemfiles locking different versions of 100 gems.
+
+### Reference comparison
+
+Release builds on Apple Silicon macOS, seven measured runs per case, before (`61730a5`) and after the scanner and matching changes. These synthetic workloads isolate specific costs, not expected times for an arbitrary Rails project.
+
+| Workload | Before (ms) | After (ms) | Before (MiB) | After (MiB) |
+|---|---:|---:|---:|---:|
+| 2,000 appends | 31.29 | 10.66 | 6.02 | 5.44 |
+| 8,000 appends | 335.99 | 19.33 | 10.70 | 9.88 |
+| Text, cache disabled | 66.99 | 43.19 | 37.59 | 15.83 |
+| Text, cache fill | 67.40 | 48.55 | 45.34 | 21.75 |
+| Text, warm | 54.57 | 22.90 | 45.09 | 21.84 |
+| JSON, warm | 89.26 | 54.98 | 122.86 | 38.52 |
+| Baseline diff | 25.00 | 19.62 | 39.14 | 14.81 |
+| No matches, warm | 28.51 | 24.21 | 27.31 | 21.62 |
+| Local path gem, warm | 46.20 | 28.56 | 28.25 | 21.09 |
+| 32 MiB of scripts | 17.44 | 12.67 | 36.33 | 11.03 |
+| 8,000 shared-prefix requires | 88.92 | 32.51 | 39.45 | 37.86 |
+| Two Gemfiles, 100 gems each | 13.91 | 14.21 | 5.16 | 5.06 |
+
+For the shared-prefix case, Gemfile parsing fell from 42.73 to 9.43 ms and matching from 25.79 to 4.15 ms. The monorepo case now resolves both locked versions instead of choosing one; the measured wall-time difference was 0.30 ms.
 
 ## Testing
 

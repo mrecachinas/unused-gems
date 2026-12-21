@@ -225,6 +225,257 @@ fn relative_path(path: &str) -> String {
 }
 
 #[test]
+fn yaml_require_suffixes_match_declarations() {
+    for config in [".rubocop.yml", ".standard.yml"] {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("Gemfile"),
+            "gem 'widget', require: 'widget.rb'\n",
+        );
+        write(&dir.path().join(config), "require: widget.rb\n");
+        let results = run_json(dir.path(), &[]);
+        assert_eq!(results["widget"]["status"], "used", "{config}");
+        assert_eq!(results["widget"]["files"][0], config);
+    }
+}
+
+#[test]
+fn cached_extension_replaces_broad_match_but_not_independent_evidence() {
+    fn archive(path: &str, contents: &[u8]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, path, contents).unwrap();
+        tar.into_inner().unwrap()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("Gemfile"),
+        "gem 'omniauth'\ngem 'custom-login'\n",
+    );
+    write(
+        &root.join("app.rb"),
+        "require 'omniauth/strategies/custom'\n",
+    );
+    write(&root.join(".bundle/config"), "BUNDLE_PATH: vendor/bundle\n");
+    std::fs::create_dir_all(root.join("vendor/bundle/gems")).unwrap();
+    std::fs::create_dir_all(root.join("vendor/cache")).unwrap();
+    let data = archive("lib/omniauth/strategies/custom.rb", b"");
+    let mut gz = flate2::read::GzEncoder::new(data.as_slice(), flate2::Compression::fast());
+    let mut compressed = Vec::new();
+    std::io::Read::read_to_end(&mut gz, &mut compressed).unwrap();
+    std::fs::write(
+        root.join("vendor/cache/custom-login-1.0.gem"),
+        archive("data.tar.gz", &compressed),
+    )
+    .unwrap();
+
+    let results = run_json(root, &[]);
+    assert_eq!(results["custom-login"]["status"], "used");
+    assert_eq!(results["omniauth"]["status"], "unused");
+    let status = Command::new(env!("CARGO_BIN_EXE_unused-gems"))
+        .arg(root)
+        .output()
+        .unwrap()
+        .status;
+    assert_eq!(status.code(), Some(1));
+    write(
+        &root.join("app.rb"),
+        "require 'omniauth/strategies/custom'\nOmniAuth.config\n",
+    );
+    let results = run_json(root, &[]);
+    assert_eq!(results["omniauth"]["evidence"][0]["type"], "module");
+    write(&root.join("bin/setup"), "bundle exec omniauth\n");
+    write(
+        &root.join("config/database.yml"),
+        "test:\n  adapter: omniauth\n",
+    );
+    let results = run_json(root, &[]);
+    let evidence = results["omniauth"]["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence.iter().any(|e| e["type"] == "script"));
+    assert!(evidence.iter().any(|e| e["type"] == "database_adapter"));
+}
+
+#[test]
+fn configured_bundle_does_not_supply_its_own_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("Gemfile"), "gem 'widget'\ngem 'helper'\n");
+    write(&root.join(".bundle/config"), "BUNDLE_PATH: 'local-gems'\n");
+    let lib = root.join("local-gems/ruby/3.4.0/gems/widget-1.0/lib");
+    write(
+        &lib.join("widget.rb"),
+        "require 'helper'\nmodule Widget; end\n",
+    );
+    write(&lib.join("real_entry.rb"), "");
+    let results = run_json(root, &[]);
+    assert_eq!(results["widget"]["status"], "unused");
+    assert_eq!(results["helper"]["status"], "unused");
+    write(&root.join("app.rb"), "require 'real_entry.rb'\n");
+    assert_eq!(run_json(root, &[])["widget"]["status"], "used");
+}
+
+#[test]
+fn explicit_sources_never_fall_back_to_registry_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("Gemfile"),
+        "gem 'widget', path: 'missing'\ngem 'gizmo', git: 'https://example.test/gizmo.git'\n",
+    );
+    write(&root.join(".bundle/config"), "BUNDLE_PATH: vendor/bundle\n");
+    for gem in ["widget", "gizmo"] {
+        write(
+            &root.join(format!("vendor/bundle/gems/{gem}-1.0/lib/stale.rb")),
+            "",
+        );
+    }
+    write(&root.join("app.rb"), "require 'stale'\n");
+    let results = run_json(root, &[]);
+    for gem in ["widget", "gizmo"] {
+        assert_eq!(results[gem]["status"], "unused");
+    }
+}
+
+#[test]
+fn each_manifest_contributes_only_its_locked_artifact_in_either_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join(".bundle/config"), "BUNDLE_PATH: vendor/bundle\n");
+    for version in 1..=3 {
+        write(
+            &root.join(format!(
+                "vendor/bundle/gems/widget-{version}.0/lib/api{version}.rb"
+            )),
+            "",
+        );
+        write(&root.join(format!("Gemfile{version}")), "gem 'widget'\n");
+        write(
+            &root.join(format!("Gemfile{version}.lock")),
+            &format!("GEM\n  specs:\n    widget ({version}.0)\n"),
+        );
+    }
+    write(
+        &root.join("app.rb"),
+        "require 'api1'\nrequire 'api2'\nrequire 'api3'\n",
+    );
+    let forward = run_json(root, &["--gemfile", "Gemfile1", "--gemfile", "Gemfile2"]);
+    let reverse = run_json(root, &["--gemfile", "Gemfile2", "--gemfile", "Gemfile1"]);
+    assert_eq!(forward, reverse);
+    assert_eq!(
+        forward["widget"]["require_paths"],
+        serde_json::json!(["api1", "api2", "widget"])
+    );
+    assert_eq!(forward["widget"]["evidence"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn excluded_declarations_and_local_bundle_setup_do_not_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    path_gem_project(root);
+    write(&root.join("Gemfile"), "gem 'foopath', path: 'engines/foopath'\ngem 'widget', platforms: :jruby, require: 'jruby_api'\ngem 'widget', platforms: :mri\ngem 'other'\n");
+    write(
+        &root.join("engines/foopath/test/helper.rb"),
+        "Bundler.require(*Rails.groups)\n",
+    );
+    write(&root.join("app.rb"), "require 'jruby_api'\n");
+    let results = run_json(root, &[]);
+    for name in ["foopath", "widget", "other"] {
+        assert_eq!(results[name]["status"], "unused");
+    }
+}
+
+#[test]
+fn rails_evidence_respects_masks_skips_and_warm_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("Gemfile"), "gem 'pg'\ngem 'redis'\ngem 'dalli'\ngem 'aws-sdk-s3'\ngem 'selenium-webdriver'\ngem 'cuprite'\n");
+    write(&root.join("config/application.rb"), "doc = <<~DOC\n  config.cache_store = :redis_cache_store\nDOC\nconfig.cache_store = :mem_cache_store\nRails.application.config.active_storage.service = :amazon\n");
+    write(&root.join("config/storage.yml"), "amazon:\n  service: S3\n");
+    write(
+        &root.join("config/database.yml.erb"),
+        "test:\n  adapter: postgresql\n",
+    );
+    write(&root.join("test/system.rb"), "class Ui < ActionDispatch::SystemTestCase\n=begin\ndriven_by :selenium\n=end\n  driven_by :cuprite\nend\n");
+    let scan = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_unused-gems"))
+            .args(["-q", "-o", "json"])
+            .args(args)
+            .arg(root)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] == "used")
+            .map(|r| r["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let expected = ["aws-sdk-s3", "cuprite", "dalli", "pg"];
+    assert_eq!(scan(&[]), expected);
+    assert_eq!(scan(&[]), expected);
+    assert_eq!(scan(&["--skip-dirs", "config"]), ["cuprite"]);
+    assert_eq!(
+        run_json(root, &[])["pg"]["files"][0],
+        "config/database.yml.erb"
+    );
+}
+
+#[test]
+fn most_specific_require_or_constant_owns_the_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("Gemfile"), "gem 'rack'\ngem 'rack-attack'\n");
+    for code in [
+        "require 'rack/attack/configuration'",
+        "Rack::Attack.blocklist('x')",
+        "require 'rack/attack'\nRack::Attack.blocklist('x')",
+    ] {
+        write(&root.join("app.rb"), code);
+        let results = run_json(root, &[]);
+        assert_eq!(results["rack"]["status"], "unused", "{code}");
+        assert_eq!(results["rack-attack"]["status"], "used", "{code}");
+        let status = Command::new(env!("CARGO_BIN_EXE_unused-gems"))
+            .args(["-q", "--no-cache"])
+            .arg(root)
+            .output()
+            .unwrap()
+            .status;
+        assert_eq!(status.code(), Some(1));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_sources_emit_a_diagnostic() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.rb");
+    write(&dir.path().join("Gemfile"), "gem 'widget'");
+    write(&file, "require 'widget'");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o0)).unwrap();
+    if std::fs::read(&file).is_err() {
+        let out = Command::new(env!("CARGO_BIN_EXE_unused-gems"))
+            .args(["-q", "--no-cache"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Warning: cannot read") && stderr.contains("app.rb"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn path_gem_cannot_use_its_own_requires_declarations_or_constants() {
     for code in [
         "require 'foopath'\n",

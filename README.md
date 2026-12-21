@@ -168,6 +168,8 @@ cargo bench -- --save-baseline main   # before a change
 cargo bench -- --baseline main        # after
 ```
 
+For a [before/after comparison of runtime and peak memory](docs/ARCHITECTURE.md#performance), run `python3 benches/compare.py` with two release binaries on macOS or Linux.
+
 ## Development
 
 ```bash
