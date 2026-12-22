@@ -55,7 +55,7 @@ Parse Gemfile (ruby-prism AST)
 
 **RuboCop configs:** `.rubocop*.yml` / `.standard*.yml` are parsed with serde_yaml (`require`/`plugins` strings, lists or single-key maps; `inherit_gem` keys) with a line-based fallback for non-YAML (ERB) configs.
 
-**Walking:** Symlinks are followed (loops are skipped). `--skip-dirs` entries match directory names, or paths relative to the scan root when they contain a separator (`app/legacy`).
+**Walking:** Symlinks are followed (loops are skipped). `WalkOptions.project_dirs` holds the scan root and each analyzed Gemfile's directory; script paths, default skip directories and BUNDLE_PATH are relative to the innermost one, never to the scan root alone. `--skip-dirs` entries match directory names, or paths relative to the scan root when they contain a separator (`app/legacy`).
 
 **Gem path discovery (introspect.rs `find_gem_paths`):** BUNDLE_PATH (`ruby/<api>` of the active Ruby, else newest) → GEM_PATH + GEM_HOME → filesystem probes for rbenv, rvm, mise, asdf, chruby and a version-manager `ruby` on PATH (each yields `<prefix>/lib/ruby/gems/<api>` + `~/.gem/ruby/<api>`) → `gem environment gempath` run in the project dir as a last resort. Installed versions are ordered with `Gem::Version` semantics (prereleases sort first).
 

@@ -1,5 +1,6 @@
 //! Behavior of the command line itself, independent of how evidence is found.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -15,6 +16,61 @@ fn write_files(project: &Path, files: &[(&str, &str)]) {
         let path = project.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
+    }
+}
+
+fn statuses(command: &mut Command) -> BTreeMap<String, String> {
+    let output = command.args(["--output", "json"]).output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let results = report["results"].as_array().unwrap().iter();
+    results
+        .map(|gem| {
+            let field = |name: &str| gem[name].as_str().unwrap().to_string();
+            (field("name"), field("status"))
+        })
+        .collect()
+}
+
+#[test]
+fn nested_gemfile_brings_its_own_scripts_config_and_bundle() {
+    let repo = tempfile::tempdir().unwrap();
+    write_files(
+        repo.path(),
+        &[
+            (
+                "apps/shop/Gemfile",
+                "gem 'rubocop'\ngem 'mysql2'\ngem 'oddly-named'\ngem 'stale'\ngem 'cached'\n",
+            ),
+            ("apps/shop/bin/ci", "#!/bin/sh\nbundle exec rubocop\n"),
+            (
+                "apps/shop/config/database.yml",
+                "production:\n  adapter: mysql2\n",
+            ),
+            (
+                "apps/shop/.bundle/config",
+                "---\nBUNDLE_PATH: \"gems-dir\"\n",
+            ),
+            (
+                "apps/shop/gems-dir/ruby/3.4.0/gems/oddly-named-1.0.0/lib/surprise.rb",
+                "require 'stale'\nmodule Surprise; end\n",
+            ),
+            ("apps/shop/tmp/cache/generated.rb", "require 'cached'\n"),
+            ("apps/shop/app.rb", "require 'surprise'\n"),
+            // Another app's scripts say nothing about this Gemfile.
+            ("apps/blog/bin/ci", "#!/bin/sh\nbundle exec stale\n"),
+        ],
+    );
+    let expected = [
+        ("cached", "unused"),
+        ("mysql2", "used"),
+        ("oddly-named", "used"),
+        ("rubocop", "used"),
+        ("stale", "unused"),
+    ];
+    for gemfile in ["apps/shop/Gemfile", "apps/blog/../shop/Gemfile"] {
+        let found = statuses(unused_gems(repo.path()).args(["--gemfile", gemfile]));
+        let expected = expected.map(|(name, status)| (name.to_string(), status.to_string()));
+        assert_eq!(found, BTreeMap::from(expected), "{gemfile}");
     }
 }
 

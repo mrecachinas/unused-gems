@@ -35,7 +35,7 @@ impl BundleIndex {
     }
 
     fn build(
-        dir: &Path,
+        project_dirs: &[PathBuf],
         gem_paths: &[PathBuf],
         manifests: &[Vec<types::GemEntry>],
         locks: &[(PathBuf, lockfile::Lockfile)],
@@ -43,7 +43,7 @@ impl BundleIndex {
     ) -> (Vec<BundleIndex>, Vec<String>) {
         let (registry, cached) = rayon::join(
             || introspect::installed_candidates(gem_paths),
-            || introspect::vendor_candidates(dir),
+            || introspect::vendor_candidates(project_dirs),
         );
         let indexes = manifests.par_iter().zip(locks).map(|(manifest, (path, lock))| {
             let mut names: Vec<_> = manifest.iter().map(|gem| gem.name.clone()).collect();
@@ -51,7 +51,7 @@ impl BundleIndex {
             let mut installed = registry.select_declared(&names, lock, platform);
             let mut vendor = cached.select_declared(&names, lock, platform);
             introspect::index_declared_gem_sources(
-                dir, manifest, gem_paths, std::slice::from_ref(path), &mut installed,
+                &project_dirs[0], manifest, gem_paths, std::slice::from_ref(path), &mut installed,
             );
             for gem in manifest {
                 if gem.source.is_some() || installed.contains_key(&gem.name) {
@@ -236,6 +236,19 @@ fn main() {
         vec![gemfile::default_gemfile_path(&dir)]
     };
 
+    // Bundler keeps settings, scripts, vendored gems and caches next to each
+    // Gemfile. The scan root comes first.
+    let mut project_dirs = vec![dir.clone()];
+    for path in &gemfile_paths {
+        let mut project = path.parent().unwrap_or(&dir).to_path_buf();
+        if project.components().any(|part| part.as_os_str() == "..") {
+            project = project.canonicalize().unwrap_or(project);
+        }
+        if !project_dirs.contains(&project) {
+            project_dirs.push(project);
+        }
+    }
+
     // Check Gemfile existence before parsing (exit 2 if missing)
     let missing_gemfiles: Vec<&PathBuf> = gemfile_paths.iter().filter(|p| !p.exists()).collect();
     if !missing_gemfiles.is_empty() {
@@ -342,22 +355,38 @@ fn main() {
         "concurrent_init",
         rayon::join(
             || {
-                let gp = timed!("find_gem_paths", introspect::find_gem_paths(&dir));
+                let gem_paths = timed!("find_gem_paths", {
+                    let mut paths = introspect::find_gem_paths(&dir);
+                    for project in &project_dirs[1..] {
+                        let bundled = introspect::bundled_gem_path(project);
+                        paths.extend(bundled.filter(|path| !paths.contains(path)));
+                    }
+                    paths
+                });
                 timed!(
                     "build_gem_index",
-                    BundleIndex::build(&dir, &gp, &manifests, &locks, current_gem_platform)
+                    BundleIndex::build(
+                        &project_dirs,
+                        &gem_paths,
+                        &manifests,
+                        &locks,
+                        current_gem_platform
+                    )
                 )
             },
             || {
                 timed!(
                     "scan_source_tree",
-                    scanner::scan_source_tree_with_path_gems(
+                    scanner::scan_source_tree_with_options(
                         &dir,
-                        &skip_dirs,
-                        &extra_refs,
                         cache_for_scan,
-                        walker_threads,
-                        &path_gems,
+                        &scanner::WalkOptions {
+                            skip_dirs: &skip_dirs,
+                            explicit_skip_dirs: &extra_refs,
+                            threads: walker_threads,
+                            gems: &path_gems,
+                            project_dirs: &project_dirs,
+                        },
                     )
                 )
             },

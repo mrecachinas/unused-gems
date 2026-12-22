@@ -200,6 +200,7 @@ flowchart LR
 - Every analyzed Gemfile (including `eval_gemfile` targets) must be a readable regular file with valid Ruby syntax, otherwise the run exits `2`. `--allow-missing-gemfile` does not suppress this.
 - Lockfiles of Gemfiles that are not analyzed are ignored.
 - With repeated `--gemfile`, each manifest selects its own installed and cached artifacts from a shared directory listing. Their require paths, constants and executables contribute to one result per gem name. The source tree is scanned once.
+- The directory of each analyzed Gemfile is a project, like the scan root: its `.bundle/config`, `vendor/cache`, CI files and `bin/`, `script/` and `scripts/` are used, and its `tmp/`, `log/`, `vendor/` and similar directories are skipped. Scripts of nested apps whose Gemfile isn't analyzed don't count.
 
 ### Declarations
 
@@ -280,7 +281,8 @@ Module names are the union of:
 
 - Parallel walk via the `ignore` crate; generated sources are scanned even when gitignored.
 - Symlinks are followed; loops are skipped.
-- `--skip-dirs` entries match directory names, or root-relative paths when they contain a separator (`app/legacy`). This includes Rails configuration. The walker excludes installation directories under the configured bundle path, and reports unreadable sources on stderr.
+- `vendor`, `tmp`, `log`, `coverage`, `pkg` and `doc` are skipped at the top of the scan root and of each analyzed Gemfile's directory; `.git`, `.bundle`, `node_modules` and `vendor/bundle` anywhere.
+- `--skip-dirs` entries match directory names, or root-relative paths when they contain a separator (`app/legacy`). This includes Rails configuration. The walker excludes installation directories under each project's configured bundle path, and reports unreadable sources on stderr.
 
 ### Byte scanners
 

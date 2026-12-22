@@ -172,24 +172,21 @@ fn push_unique_dir(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// The gem directory under a project's configured BUNDLE_PATH.
+pub fn bundled_gem_path(project_dir: &Path) -> Option<PathBuf> {
+    let bundle_path = project_dir.join(configured_bundle_path(project_dir)?);
+    // Bundler installs under <BUNDLE_PATH>/ruby/<api_version>/, but some
+    // layouts put gems directly under BUNDLE_PATH.
+    find_bundler_gem_root(&bundle_path, project_dir)
+        .or_else(|| bundle_path.join("gems").is_dir().then_some(bundle_path))
+}
+
 /// Find gem installation directories. Tries fast filesystem probes first,
 /// only falling back to the `gem` subprocess as a last resort.
 pub fn find_gem_paths(project_dir: &Path) -> Vec<PathBuf> {
     // 1. Check .bundle/config for BUNDLE_PATH (vendored gems)
-    if let Some(bundle_path) = configured_bundle_path(project_dir) {
-        let abs = if bundle_path.is_absolute() {
-            bundle_path
-        } else {
-            project_dir.join(bundle_path)
-        };
-        // Bundler installs under <BUNDLE_PATH>/ruby/<api_version>/
-        if let Some(gem_root) = find_bundler_gem_root(&abs, project_dir) {
-            return vec![gem_root];
-        }
-        // Some layouts put gems directly under BUNDLE_PATH
-        if abs.join("gems").is_dir() {
-            return vec![abs];
-        }
+    if let Some(gem_root) = bundled_gem_path(project_dir) {
+        return vec![gem_root];
     }
 
     // 2. GEM_PATH / GEM_HOME env. RubyGems searches GEM_PATH followed by
@@ -2084,21 +2081,16 @@ pub fn build_vendor_cache_path_index_for_lock(
     lockfile: &Lockfile,
     current_platform: Option<&str>,
 ) -> HashMap<String, PathBuf> {
-    vendor_candidates(project_dir).select(lockfile, current_platform)
+    vendor_candidates(&[project_dir.to_path_buf()]).select(lockfile, current_platform)
 }
 
-pub fn vendor_candidates(project_dir: &Path) -> ArtifactCandidates {
-    let cache_dir = project_dir.join("vendor").join("cache");
-    if !cache_dir.is_dir() {
-        return ArtifactCandidates::default();
-    }
-
+/// Every `.gem` file in the `vendor/cache` of the given projects.
+pub fn vendor_candidates(project_dirs: &[PathBuf]) -> ArtifactCandidates {
     let mut candidates: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let entries = match std::fs::read_dir(&cache_dir) {
-        Ok(rd) => rd,
-        Err(_) => return ArtifactCandidates::default(),
-    };
-    for entry in entries.flatten() {
+    let caches = project_dirs
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir.join("vendor").join("cache")).ok());
+    for entry in caches.flatten().flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "gem") {
             continue;
