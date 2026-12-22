@@ -11,6 +11,12 @@ use regex::Regex;
 use crate::file_index::{self, FileIndex, FxHasher};
 use crate::types::{FileResult, GemEntry, GemSource, RailsFact, ScanResults};
 
+/// A YAML file that mentions none of these says nothing about gems. Extend this
+/// when reading anything else from YAML.
+static YAML_TOKENS_RE: Lazy<BytesRegex> =
+    Lazy::new(|| BytesRegex::new(r"require|autoload|Gem\.|rubocop|plugins|inherit_gem").unwrap());
+const LONGEST_YAML_TOKEN: usize = "inherit_gem".len();
+
 // YAML-specific regexes (rarely hit, not worth hand-rolling).
 // Use bytes-mode regex to avoid String::from_utf8_lossy allocations.
 static RUBOCOP_RE: Lazy<BytesRegex> =
@@ -2273,6 +2279,16 @@ fn scan_gem_bin_filtered(bytes: &[u8], mask: &[u8], results: &mut Vec<String>) {
     }
 }
 
+/// Whether the scanners above would find anything if no text were skipped.
+/// Most YAML files that say `require` only do so in prose or in `required:`.
+fn has_ruby_calls(bytes: &[u8]) -> bool {
+    let mut found = Vec::new();
+    scan_requires_filtered(bytes, &[], &mut found);
+    scan_autoloads_filtered(bytes, &[], &mut found);
+    scan_gem_bin_filtered(bytes, &[], &mut found);
+    !found.is_empty() || BUNDLER_REQUIRE_FINDER.find(bytes).is_some()
+}
+
 /// Per-file set of unique constant names, borrowed from the file bytes so
 /// repeated occurrences never allocate.
 type FileModuleSet<'a> = HashSet<&'a [u8], std::hash::BuildHasherDefault<FxHasher>>;
@@ -3379,7 +3395,8 @@ pub fn scan_source_tree_with_options(
                             }
                         }
                         if is_config || (cfg!(not(unix)) && is_source && use_cache) {
-                            let Some(content) = shared_bytes.take().or_else(|| read_source(path))
+                            let Some(content) =
+                                shared_bytes.take().or_else(|| read_source(path, is_config))
                             else {
                                 return ignore::WalkState::Continue;
                             };
@@ -3438,39 +3455,39 @@ pub fn scan_source_tree_with_options(
                             } else {
                                 // Cache miss: scan file
 
-                                let Some(content) = shared_bytes.or_else(|| read_source(path))
+                                let Some(content) =
+                                    shared_bytes.or_else(|| read_source(path, false))
                                 else {
                                     return ignore::WalkState::Continue;
                                 };
-                                if let Some(mut file_result) = scan_file_bytes_with(
+                                let mut file_result = scan_file_bytes_with(
                                     &rel_path,
                                     &content,
                                     &mut flush_buf.local_modules,
                                     use_cache,
-                                ) {
-                                    file_result.owners = owners;
-                                    let requires = std::mem::take(&mut file_result.requires);
-                                    flush_buf.add_requires(&requires, &rel_path);
-                                    // The file's own unique module list doubles as its
-                                    // cache entry (no scan of the thread-wide map).
-                                    let file_modules = std::mem::take(&mut file_result.modules);
-                                    if let Some(ref md) = metadata {
-                                        flush_buf.cache_buf.push(CacheUpdate {
-                                            #[cfg(not(unix))]
-                                            content_fingerprint: fingerprint
-                                                .expect("cached files are read before validation"),
-                                            rel_path: rel_path.to_string(),
-                                            mtime: cache_timestamp,
-                                            size: md.len(),
-                                            requires,
-                                            modules: file_modules,
-                                            bundler_groups: file_result.bundler_groups.clone(),
-                                            bundler_require_all: file_result.bundler_require_all,
-                                            rails: file_result.rails.clone(),
-                                        });
-                                    }
-                                    flush_buf.keep(file_result);
+                                );
+                                file_result.owners = owners;
+                                let requires = std::mem::take(&mut file_result.requires);
+                                flush_buf.add_requires(&requires, &rel_path);
+                                // The file's own unique module list doubles as its
+                                // cache entry (no scan of the thread-wide map).
+                                let file_modules = std::mem::take(&mut file_result.modules);
+                                if let Some(ref md) = metadata {
+                                    flush_buf.cache_buf.push(CacheUpdate {
+                                        #[cfg(not(unix))]
+                                        content_fingerprint: fingerprint
+                                            .expect("cached files are read before validation"),
+                                        rel_path: rel_path.to_string(),
+                                        mtime: cache_timestamp,
+                                        size: md.len(),
+                                        requires,
+                                        modules: file_modules,
+                                        bundler_groups: file_result.bundler_groups.clone(),
+                                        bundler_require_all: file_result.bundler_require_all,
+                                        rails: file_result.rails.clone(),
+                                    });
                                 }
+                                flush_buf.keep(file_result);
                             }
                         }
                     }
@@ -3657,12 +3674,53 @@ fn scan_file(path: &str, dir: &str, thread_modules: &mut FileIndex) -> Option<Fi
     scan_file_with(path, dir, thread_modules, true)
 }
 
-fn read_source(path: &Path) -> Option<Vec<u8>> {
-    std::fs::read(path)
+/// Read a file. Large YAML files are mostly data, such as recorded responses:
+/// unless `whole` is set, one that says nothing about gems is searched in
+/// pieces instead of being loaded, and counts as empty.
+fn read_source(path: &Path, whole: bool) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek};
+    let read = || {
+        // Plain read() is faster than mmap for single sequential reads (no VMA/TLB overhead)
+        if whole || source_kind(path) != Some(SourceKind::Yaml) {
+            return std::fs::read(path);
+        }
+        let mut file = std::fs::File::open(path)?;
+        if file.metadata()?.len() > YAML_PIECE as u64 {
+            if !mentions_yaml_token(&file)? {
+                return Ok(Vec::new());
+            }
+            file.rewind()?;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    read()
         .inspect_err(|err| {
             eprintln!("Warning: cannot read {}: {err}", path.display());
         })
         .ok()
+}
+
+const YAML_PIECE: usize = 256 * 1024;
+
+fn mentions_yaml_token(mut source: impl std::io::Read) -> std::io::Result<bool> {
+    let mut piece = vec![0; YAML_PIECE];
+    let mut kept = 0;
+    loop {
+        let filled = match source.read(&mut piece[kept..]) {
+            Ok(0) => return Ok(false),
+            Ok(read) => kept + read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if YAML_TOKENS_RE.is_match(&piece[..filled]) {
+            return Ok(true);
+        }
+        // A token can start in one piece and end in the next.
+        kept = filled.min(LONGEST_YAML_TOKEN - 1);
+        piece.copy_within(filled - kept..filled, 0);
+    }
 }
 
 #[cfg(test)]
@@ -3672,16 +3730,15 @@ fn scan_file_with(
     thread_modules: &mut FileIndex,
     keep_module_list: bool,
 ) -> Option<FileResult> {
-    // Plain read() is faster than mmap for single sequential reads (no VMA/TLB overhead)
-    let bytes = read_source(Path::new(path))?;
+    let bytes = read_source(Path::new(path), false)?;
     let path = Path::new(path);
     let rel_path = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
-    scan_file_bytes_with(
+    Some(scan_file_bytes_with(
         &Arc::from(&*rel_path),
         &bytes,
         thread_modules,
         keep_module_list,
-    )
+    ))
 }
 
 fn scan_file_bytes_with(
@@ -3689,17 +3746,19 @@ fn scan_file_bytes_with(
     bytes: &[u8],
     thread_modules: &mut FileIndex,
     keep_module_list: bool,
-) -> Option<FileResult> {
-    if bytes.is_empty() {
-        return None;
-    }
-
+) -> FileResult {
     let path = Path::new(&**rel_path);
     let kind = source_kind(path).or_else(|| {
         (path.extension().is_none() && has_ruby_shebang(bytes)).then_some(SourceKind::Ruby)
     });
     let is_ruby = kind == Some(SourceKind::Ruby);
     let is_yaml = kind == Some(SourceKind::Yaml);
+    if bytes.is_empty() || (is_yaml && !YAML_TOKENS_RE.is_match(bytes)) {
+        return FileResult {
+            rel_path: Arc::clone(rel_path),
+            ..FileResult::default()
+        };
+    }
     let template_kind = match kind {
         Some(SourceKind::Template(kind)) => kind,
         _ => TemplateKind::None,
@@ -3717,13 +3776,17 @@ fn scan_file_bytes_with(
         LineCommentKind::Hash
     };
 
-    let has_ruby_scan_tokens = REQUIRE_FINDER.find(bytes).is_some()
-        || AUTOLOAD_FINDER.find(bytes).is_some()
-        || GEM_DOT_FINDER.find(bytes).is_some()
-        || BUNDLER_REQUIRE_FINDER.find(bytes).is_some();
+    let has_ruby_scan_tokens = if is_yaml {
+        has_ruby_calls(bytes)
+    } else {
+        REQUIRE_FINDER.find(bytes).is_some()
+            || AUTOLOAD_FINDER.find(bytes).is_some()
+            || GEM_DOT_FINDER.find(bytes).is_some()
+            || BUNDLER_REQUIRE_FINDER.find(bytes).is_some()
+    };
 
-    // YAML does not use module scanning, so files without Ruby scan tokens can
-    // skip the full-size comment/string mask and all four Ruby token scanners.
+    // YAML does not use module scanning, so files without Ruby calls can skip
+    // the full-size comment/string mask and all four Ruby token scanners.
     let mask = if !is_yaml || has_ruby_scan_tokens {
         build_skip_mask_for_template(
             bytes,
@@ -3836,7 +3899,7 @@ fn scan_file_bytes_with(
         }
     }
 
-    Some(FileResult {
+    FileResult {
         rel_path: Arc::clone(rel_path),
         owners: Vec::new(),
         requires,
@@ -3844,7 +3907,7 @@ fn scan_file_bytes_with(
         bundler_groups,
         bundler_require_all,
         rails,
-    })
+    }
 }
 
 /// `config/puma.rb` and `config/puma/production.rb`.
@@ -5040,7 +5103,7 @@ require 'real_regex'
         let dir_str = dir.path().to_string_lossy().to_string();
         let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
-        assert!(result.is_none()); // empty files are skipped
+        assert!(result.unwrap().requires.is_empty());
     }
 
     #[test]
@@ -5413,7 +5476,7 @@ require 'data_only'
 "#;
         let mut modules = FileIndex::default();
         let path = Arc::from("bin/tool");
-        let result = scan_file_bytes_with(&path, bytes, &mut modules, false).unwrap();
+        let result = scan_file_bytes_with(&path, bytes, &mut modules, false);
         assert_eq!(result.requires, vec!["real"]);
     }
 
@@ -5433,7 +5496,7 @@ require 'data_only'
             ("lib/puma.rb", vec![]),
         ] {
             let result = scan_file_bytes_with(&Arc::from(path), source, &mut modules, false);
-            assert_eq!(result.unwrap().requires, expected, "{path}");
+            assert_eq!(result.requires, expected, "{path}");
         }
     }
 
@@ -5654,6 +5717,36 @@ require 'data_only'
         let (results2, updates2) = scan_source_tree(dir.path(), &[], cache2);
         assert!(results2.requires.contains_key("cached_gem"));
         assert!(updates2.is_empty()); // all cache hits
+    }
+
+    #[test]
+    fn large_yaml_data_is_searched_without_loading_it() {
+        let token = "inherit_gem";
+        for start in YAML_PIECE - token.len()..=YAML_PIECE {
+            let source = " ".repeat(start) + token;
+            assert!(mentions_yaml_token(source.as_bytes()).unwrap(), "{start}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (cassette, late) = (dir.path().join("cassette.yml"), dir.path().join("late.yml"));
+        let data = "- body: recorded\n".repeat(YAML_PIECE / 8);
+        std::fs::write(&cassette, &data).unwrap();
+        std::fs::write(&late, data + "plugins:\n  - late\n").unwrap();
+        assert!(read_source(&cassette, false).unwrap().is_empty());
+
+        let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
+        let (results, updates) = scan_source_tree(dir.path(), &[], cache);
+        assert!(results.requires.contains_key("late"));
+        // Both are cached, so warm runs don't search the data again.
+        assert_eq!(updates.len(), 2);
+    }
+
+    #[test]
+    fn ruby_in_yaml_counts_outside_comments() {
+        let mut modules = FileIndex::default();
+        let source = b"# require 'old'\nrequired: true\nscript: |\n  require 'json'\n";
+        let result = scan_file_bytes_with(&Arc::from("a.yml"), source, &mut modules, false);
+        assert_eq!(result.requires, vec!["json"]);
     }
 
     #[test]
@@ -6491,7 +6584,7 @@ require 'data_only'
             dir.path().to_str().unwrap(),
             &mut modules,
         );
-        assert!(result.is_none());
+        assert!(result.unwrap().requires.is_empty());
     }
 
     #[test]

@@ -305,6 +305,8 @@ With only `sentry-rails` in the Gemfile, `Sentry.init` refers to `sentry-ruby`, 
 
 Scanners use `memchr::memmem::Finder` (SIMD) and per-file dedup over borrowed `&[u8]` before touching shared maps. Heredoc terminators are indexed once per file on demand, with separate lookups for plain and indentation-tolerant delimiters. Prism disambiguates potential plain heredocs from appends to local variables. `source_kind` classifies files by extension or name, including plain Ruby templates (`*.axlsx`, `*.prawn`, `*.arb`) and DSL files such as `Dangerfile`, `Fastfile` and `.simplecov`.
 
+Most YAML is data: translations, recorded responses, API specs. One search for the few words the scanner acts on (`YAML_TOKENS_RE`) settles most files. Files over 256 KiB are searched in pieces first and only loaded on a match.
+
 What is ignored:
 
 | File type | Filtered out |
@@ -434,7 +436,7 @@ cargo build --locked --release
 python3 benches/compare.py --runs 7 target/unused-gems-before target/release/unused-gems
 ```
 
-The CSV reports median elapsed milliseconds (including process startup), peak resident memory in MiB, Gemfile parsing time and one workload-specific stage. Both binaries use the same generated files, their own default number of workers (`--jobs` sets one for both) and one untimed warm-up per workload. `text-cold` bypasses the application cache, not the OS filesystem cache. `cache-fill` starts with no cache file on every run. Warm cases prime a separate cache for each binary. Fixtures include 80,000 constant references, distinct Ruby append operands, a large JSON baseline, script-heavy directories, a 64 MiB binary in `bin/`, 4,000 uploads without an extension, a platform-specific lockfile, shared require prefixes and two Gemfiles locking different versions of 100 gems.
+The CSV reports median elapsed milliseconds (including process startup), peak resident memory in MiB, Gemfile parsing time and one workload-specific stage. Both binaries use the same generated files, their own default number of workers (`--jobs` sets one for both) and one untimed warm-up per workload. `text-cold` bypasses the application cache, not the OS filesystem cache. `cache-fill` starts with no cache file on every run. Warm cases prime a separate cache for each binary. Fixtures include 80,000 constant references, distinct Ruby append operands, a large JSON baseline, script-heavy directories, a 64 MiB binary in `bin/`, 70 MiB of recorded YAML with 400 translation files, 4,000 uploads without an extension, a platform-specific lockfile, shared require prefixes and two Gemfiles locking different versions of 100 gems.
 
 ### Reference comparison
 

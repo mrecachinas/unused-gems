@@ -58,6 +58,14 @@ def workloads(root, binary, env):
         binary_file.truncate(64 * 1024**2)
     yield "binary-64MiB", path, ["--no-cache"], "scan_source_tree"
 
+    path = project("yaml")
+    for i in range(4):
+        (path / f"recorded{i}.yml").write_text("- body: recorded\n" * 2**20)
+    for i in range(400):
+        (path / f"locale{i}.yml").write_text(
+            "en:\n" + "  name: This field is required\n" * 1000)
+    yield "yaml-data", path, ["--no-cache"], "scan_source_tree"
+
     path = project("uploads")
     (path / "config").mkdir()
     (path / "config/storage.yml").write_text("local:\n  service: Disk\n")
