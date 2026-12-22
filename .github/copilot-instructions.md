@@ -37,7 +37,7 @@ Parse Gemfile (ruby-prism AST)
 - `scanner.rs` — hand-rolled byte scanners (memchr/SIMD), no per-file regex
 - `introspect.rs` — discovers require paths and module names from installed gems or vendor/cache tarballs
 - `matcher.rs` — matches gems to scan results, produces evidence-backed results
-- `scripts.rs` — scans scripts (Rakefile/`*.rake`, shell, Make, Docker, Procfile, CI YAML including Drone `commands:`, and mise TOML tasks) for gem executables run in command position (`bundle exec`, `bin/`, first word after `&&`/`;`/`|`…), mapping executables to gems via installed gemspecs, a curated table and `-`/`_` normalisation
+- `scripts.rs` — `script_kind` classifies a file (`ScriptKind`), then a per-format reader feeds `CommandParser` (Rakefile/`*.rake`, shell, Make, Docker, Compose, Procfile, CI YAML parsed with serde_yaml, Lefthook, mise TOML). Only gem executables in command position count (`bundle exec` also behind unknown wrappers); they map to gems via installed gemspecs, a curated table and `-`/`_` normalisation
 
 ## Key Conventions
 
@@ -51,7 +51,7 @@ Parse Gemfile (ruby-prism AST)
 - Never re-read source files outside the walker: collect new per-file facts in `scan_file_bytes_with` and expose them via `FileResult`/`ScanResults`
 - Per-file dedup (borrowed `&[u8]` sets) before touching thread-wide maps; lexer memo caches (`LexCache`) keep malformed input linear
 
-**Comment filtering:** All scanners (Ruby and non-Ruby) filter `#` comment lines. Ruby files (including extensionless Ruby-shebang scripts, classified from already-read bytes) additionally filter `=begin`/`=end` blocks, heredoc content, string/regex/percent-literal interiors (keeping `#{}` code), the `__END__` data section, and inline comments (e.g., `x = 1 # require 'foo'`). Haml/Slim tag lines are parsed so only attributes, `=` output, script lines (with `,`/`\` continuations) and `#{}` are treated as Ruby. Script scanning strips comment lines before extracting commands; only command words (not arguments) are matched against gems.
+**Comment filtering:** All scanners (Ruby and non-Ruby) filter `#` comment lines. Ruby files (including extensionless Ruby-shebang scripts, classified from already-read bytes) additionally filter `=begin`/`=end` blocks, heredoc content, string/regex/percent-literal interiors (keeping `#{}` code), the `__END__` data section, and inline comments (e.g., `x = 1 # require 'foo'`). Haml/Slim tag lines are parsed so only attributes, `=` output, script lines (with `,`/`\` continuations) and `#{}` are treated as Ruby. Script scanning strips comment lines before extracting commands; only command words (not arguments, prose or heredoc data) are matched against gems. Files in `bin/`/`script/` are sniffed (512 bytes) before being read, so binaries and data files are never loaded.
 
 **RuboCop configs:** `.rubocop*.yml` / `.standard*.yml` are parsed with serde_yaml (`require`/`plugins` strings, lists or single-key maps; `inherit_gem` keys) with a line-based fallback for non-YAML (ERB) configs.
 

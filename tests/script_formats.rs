@@ -152,3 +152,37 @@ fn drone_quoted_commands() {
     );
     assert_usage(&json, &["rubocop", "rspec"]);
 }
+
+#[test]
+fn formatter_and_require_options_count_as_references() {
+    let gemfile = "gem 'rspec_junit_formatter', require: false\ngem 'rspec-instafail', require: false\ngem 'fuubar', require: false\n";
+    for (file, contents, used) in [
+        (
+            ".rspec",
+            "--require spec_helper\n--require rspec/instafail\n-f Fuubar\n--format documentation\n",
+            vec!["rspec-instafail", "fuubar"],
+        ),
+        (
+            ".circleci.sh",
+            "OPTS=\"--format progress --format RspecJunitFormatter\" # --format Fuubar\n",
+            vec!["rspec_junit_formatter"],
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("Gemfile"), gemfile).unwrap();
+        std::fs::write(project.path().join(file), contents).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_unused-gems"))
+            .args(["--output", "json", "--no-cache", "--quiet"])
+            .arg(project.path())
+            .output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        for result in json["results"].as_array().unwrap() {
+            assert_eq!(
+                result["status"] == "used",
+                used.contains(&result["name"].as_str().unwrap()),
+                "{file}: {result}"
+            );
+        }
+    }
+}
