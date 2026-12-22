@@ -72,7 +72,7 @@ All modules live flat under `src/` and are function-based (no traits). They are 
 | `known.rs` | Curated require paths and module names for gems that heuristics get wrong |
 | `scanner.rs` | Parallel directory walk and hand-rolled byte scanners for Ruby, ERB, Haml, Slim, YAML |
 | `cache.rs` | Bincode per-file scan cache (`.unused_gems_cache`) |
-| `scripts.rs` | Gem executables in Rake, shell, Make, Docker, Procfile, CI YAML and mise tasks |
+| `scripts.rs` | Gem executables in Rake, shell, Make, Docker, Procfile, CI YAML, Lefthook and mise tasks |
 | `adapters.rs` | Built-in and user-provided Rails adapter → gem mappings |
 | `matcher.rs` | Turns scan results into evidence-backed `GemResult`s |
 | `ignore.rs` | `.unused_gems.yml` loading |
@@ -313,9 +313,24 @@ Cache entries hold requires, constants, Bundler groups, storage service names, c
 
 ## Script and CI detection
 
-`scripts.rs` scans Rakefiles/`*.rake`, shell scripts, Makefiles, Dockerfiles, Procfiles, CI YAML (including Drone `commands:`) and `mise.toml`/`.mise.toml` tasks (`run` strings or arrays, `[tasks]` shorthand).
+`scripts.rs` first decides what kind of script a file is, then reads commands the way that format writes them:
 
-Only words in **command position** count. The scanner joins continued Docker instructions, distinguishes quoted YAML values from shell lines in block scalars, and extracts shell calls from Ruby-shebang scripts. It follows `bundle exec`, `rdbg --`, `thrust` and literal `sh -c` / `bash -c` scripts without treating ordinary arguments or descriptions as commands. Executables map to gems via installed gemspecs, a curated table and `-`/`_` normalisation.
+| Files | Where commands come from |
+|---|---|
+| `Makefile`, `Justfile` | Recipe lines, without their `@`, `-` and `+` markers |
+| `Dockerfile*`, `Earthfile` | `RUN` (including `RUN <<EOF`), `CMD` and `ENTRYPOINT`, in shell or exec form |
+| Docker Compose (`compose*.yml`, `docker-compose*.yml`) | `command:` and `entrypoint:`; a list is one argument vector |
+| GitHub Actions, GitLab, CircleCI, Buildkite, Azure, Bitbucket, Drone, Travis, Taskfile, Lefthook | Values of `run:`, `script:`, `before_script:`, `command:`, `bash:` and similar keys at any depth. Files that aren't valid YAML are read line by line |
+| `Rakefile`, `*.rake`, Ruby in `bin/` or `script/` | Strings and heredocs passed to `sh`, `system`, `exec` or backticks, plus strings that are a `bundle exec` command |
+| `Jenkinsfile*` | `sh '…'` steps, including multi-line strings |
+| `Procfile*`, `mise.toml` | Process and task commands |
+| `bin/`, `script/`, `scripts/`, top-level `*.sh` | Every line of a shell script |
+
+Files in `bin/`, `script/` and `scripts/` are classified by their shebang or extension from the first 512 bytes, so binaries, Python or Node scripts and data dumps are never loaded. Scripts over 8 MiB are skipped with a warning.
+
+Only words in **command position** count, so `apt-get install redis`, `echo rubocop` and a step named `Run bundle exec rubocop` credit nothing. The parser joins continued lines, skips heredoc bodies unless a shell runs them, and follows `bundle exec`, `rdbg --`, `thrust` and `sh -c` / `bash -c` scripts. `bundle exec` also counts behind a wrapper whose own grammar is unknown (`docker compose run web bundle exec rspec`, `timeout 60 bundle exec …`, `ssh host "bundle exec …"`). Executables map to gems via installed gemspecs, a curated table and `-`/`_` normalisation.
+
+A formatter class (`--format RspecJunitFormatter`) counts as a reference to that constant, and `--require` in `.rspec` as a require.
 
 ## Rails configuration evidence
 

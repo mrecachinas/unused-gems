@@ -1,91 +1,176 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 
 use rayon::prelude::*;
 use regex::Regex;
 
-/// Check if a path matches our script file patterns.
-pub(crate) fn is_script_file(rel_path: &str, file_name: &str) -> bool {
-    // Normalize path separators for cross-platform support
-    let rel_path = &rel_path.replace('\\', "/");
-    // Exact top-level filenames
+/// How commands are written in a script file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptKind {
+    Shell,
+    Make,
+    Just,
+    /// Rakefiles and Ruby scripts: only what they hand to a shell counts.
+    Ruby,
+    Jenkins,
+    Procfile,
+    Docker,
+    /// CI configuration: commands are the values of keys such as `run:`.
+    Yaml,
+    /// Docker Compose: like `Yaml`, but a list is one argument vector.
+    Compose,
+    Mise,
+    /// `.rspec` command line options.
+    RspecOptions,
+    /// A file in `bin/`, `script/` or `scripts/` whose content decides.
+    Sniff,
+}
+
+/// Classify a file by its path relative to the project (`/` separators).
+pub(crate) fn script_kind(rel_path: &str, file_name: &str) -> Option<ScriptKind> {
+    use ScriptKind::*;
     match file_name {
-        "Makefile" | "makefile" | "GNUmakefile" | "Rakefile" | "Dockerfile" | "Procfile" => {
-            return true
-        }
-        "Jenkinsfile" => return true,
-        "Earthfile" => return true,
-        "Justfile" | "justfile" | ".justfile" => return true,
-        "Taskfile.yml" | "Taskfile.yaml" => return true,
-        "mise.toml" | ".mise.toml" | ".tool-versions" => return true,
+        "Makefile" | "makefile" | "GNUmakefile" => return Some(Make),
+        "Rakefile" => return Some(Ruby),
+        "Dockerfile" | "Earthfile" => return Some(Docker),
+        "Procfile" => return Some(Procfile),
+        "Jenkinsfile" => return Some(Jenkins),
+        "Justfile" | "justfile" | ".justfile" => return Some(Just),
+        "mise.toml" | ".mise.toml" => return Some(Mise),
+        ".rspec" | ".rspec-local" | ".rspec_parallel" => return Some(RspecOptions),
         _ => {}
     }
     // Rake task files (e.g. lib/tasks/*.rake) shell out just like the Rakefile.
     // They are also Ruby sources, so the walker scans them for requires too.
     if file_name.ends_with(".rake") {
-        return true;
+        return Some(Ruby);
     }
-    // Dockerfile.* / Procfile.* / Jenkinsfile.*
-    if file_name.starts_with("Dockerfile.")
-        || file_name.starts_with("Procfile.")
-        || file_name.starts_with("Jenkinsfile.")
+    for (prefix, kind) in [
+        ("Dockerfile.", Docker),
+        ("Procfile.", Procfile),
+        ("Jenkinsfile.", Jenkins),
+    ] {
+        if file_name.starts_with(prefix) {
+            return Some(kind);
+        }
+    }
+    if let Some(stem) = file_name
+        .strip_suffix(".yml")
+        .or_else(|| file_name.strip_suffix(".yaml"))
     {
-        return true;
+        // Including overrides such as `compose.override.yml`.
+        if matches!(stem.split('.').next(), Some("docker-compose" | "compose")) {
+            return Some(Compose);
+        }
+        let anywhere = matches!(stem, "Taskfile" | "azure-pipelines");
+        let at_root = !rel_path.contains('/')
+            && matches!(
+                stem,
+                ".gitlab-ci"
+                    | ".travis"
+                    | ".drone"
+                    | "bitbucket-pipelines"
+                    | "lefthook"
+                    | ".lefthook"
+                    | "lefthook-local"
+            );
+        let ci_dir = [
+            ".github/workflows/",
+            ".github/actions/",
+            ".buildkite/",
+            ".azure-pipelines/",
+        ]
+        .iter()
+        .any(|dir| rel_path.starts_with(dir));
+        if anywhere || at_root || ci_dir || rel_path == ".circleci/config.yml" {
+            return Some(Yaml);
+        }
     }
-    // docker-compose.yml/yaml
-    if file_name == "docker-compose.yml" || file_name == "docker-compose.yaml" {
-        return true;
-    }
-    // .github/workflows/*.yml/*.yaml , .github/actions/*.yml/*.yaml
-    if (rel_path.starts_with(".github/workflows/") || rel_path.starts_with(".github/actions/"))
-        && (file_name.ends_with(".yml") || file_name.ends_with(".yaml"))
+    let extension = file_name.rsplit_once('.').map(|(_, ext)| ext);
+    if ["script/", "scripts/", "bin/"]
+        .iter()
+        .any(|dir| rel_path.starts_with(dir))
     {
-        return true;
-    }
-    // .circleci/config.yml, .gitlab-ci.yml
-    if rel_path == ".circleci/config.yml" || rel_path == ".gitlab-ci.yml" {
-        return true;
-    }
-    // .buildkite/**/*.yml/*.yaml
-    if rel_path.starts_with(".buildkite/")
-        && (file_name.ends_with(".yml") || file_name.ends_with(".yaml"))
-    {
-        return true;
-    }
-    // .drone.yml/.drone.yaml
-    if rel_path == ".drone.yml" || rel_path == ".drone.yaml" {
-        return true;
-    }
-    // bitbucket-pipelines.yml/yaml (top-level)
-    if rel_path == "bitbucket-pipelines.yml" || rel_path == "bitbucket-pipelines.yaml" {
-        return true;
-    }
-    // azure-pipelines.yml/yaml (top-level) and .azure-pipelines/**/*.yml|yaml
-    if file_name == "azure-pipelines.yml" || file_name == "azure-pipelines.yaml" {
-        return true;
-    }
-    if rel_path.starts_with(".azure-pipelines/")
-        && (file_name.ends_with(".yml") || file_name.ends_with(".yaml"))
-    {
-        return true;
-    }
-    // script/**/* , scripts/**/* , bin/**/*
-    if rel_path.starts_with("script/")
-        || rel_path.starts_with("scripts/")
-        || rel_path.starts_with("bin/")
-    {
-        return true;
+        return Some(match extension {
+            Some("rb" | "ru") => Ruby,
+            _ => Sniff,
+        });
     }
     // Top-level *.sh, *.bash, *.bats
-    if !rel_path.contains('/')
-        && (file_name.ends_with(".sh")
-            || file_name.ends_with(".bash")
-            || file_name.ends_with(".bats"))
-    {
-        return true;
+    if !rel_path.contains('/') && matches!(extension, Some("sh" | "bash" | "bats")) {
+        return Some(Shell);
     }
-    false
+    None
+}
+
+#[cfg(test)]
+fn is_script_file(rel_path: &str, file_name: &str) -> bool {
+    script_kind(rel_path, file_name).is_some()
+}
+
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "bats"];
+
+/// Resolve `ScriptKind::Sniff` from the start of the file. Python, Node and
+/// other interpreters, binaries, and data files (`script/seed.sql`) are not
+/// scripts we can read commands from.
+fn sniff_kind(file_name: &str, head: &[u8]) -> Option<ScriptKind> {
+    if head.contains(&0) {
+        return None;
+    }
+    if crate::scanner::has_ruby_shebang(head) {
+        return Some(ScriptKind::Ruby);
+    }
+    if let Some(shebang) = head.strip_prefix(b"#!") {
+        let line = shebang.split(|&b| b == b'\n').next().unwrap_or(shebang);
+        let line = String::from_utf8_lossy(line);
+        let interpreter = line
+            .split_whitespace()
+            .map(|word| word.rsplit('/').next().unwrap_or(word))
+            .find(|word| *word != "env" && !word.starts_with('-') && !word.contains('='));
+        return interpreter
+            .is_some_and(|name| SHELLS.contains(&name))
+            .then_some(ScriptKind::Shell);
+    }
+    let extension = file_name.rsplit_once('.').map(|(_, ext)| ext);
+    match extension {
+        None | Some("command" | "ps1" | "bat" | "cmd") => Some(ScriptKind::Shell),
+        Some(ext) if SHELLS.contains(&ext) => Some(ScriptKind::Shell),
+        Some(_) => None,
+    }
+}
+
+/// Hand-written scripts are small; anything larger is data or generated.
+const MAX_SCRIPT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read a script, settling `ScriptKind::Sniff` from its first bytes so binaries
+/// and data files are never loaded. `Ok(None)` when it is not a script.
+pub(crate) fn read_script(
+    path: &Path,
+    kind: ScriptKind,
+    file_name: &str,
+) -> std::io::Result<Option<(ScriptKind, Vec<u8>)>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut content = Vec::new();
+    let mut kind = kind;
+    if kind == ScriptKind::Sniff {
+        file.by_ref().take(512).read_to_end(&mut content)?;
+        match sniff_kind(file_name, &content) {
+            Some(sniffed) => kind = sniffed,
+            None => return Ok(None),
+        }
+    }
+    if file.metadata()?.len() > MAX_SCRIPT_BYTES {
+        eprintln!(
+            "Warning: not reading commands from {}: larger than {} MiB",
+            path.display(),
+            MAX_SCRIPT_BYTES / (1024 * 1024)
+        );
+        return Ok(None);
+    }
+    file.read_to_end(&mut content)?;
+    Ok(Some((kind, content)))
 }
 
 /// Strip an inline `#` comment from a single line (no trailing `\n`).
@@ -166,98 +251,551 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Extract the string argument of a quoted literal starting at `bytes[0]`.
-/// Returns the literal's content, or the rest of the line when unquoted.
-fn literal_argument(bytes: &[u8]) -> &[u8] {
-    let (open, close) = match bytes.first() {
-        Some(b'"') => (1, b'"'),
-        Some(b'\'') => (1, b'\''),
-        Some(b'%') => match bytes.get(1) {
-            Some(b'(') => (2, b')'),
-            Some(b'[') => (2, b']'),
-            Some(b'{') => (2, b'}'),
-            Some(b'w' | b'W' | b'q' | b'Q') => match bytes.get(2) {
-                Some(b'(') => (3, b')'),
-                Some(b'[') => (3, b']'),
-                Some(b'{') => (3, b'}'),
-                _ => return bytes,
-            },
-            _ => return bytes,
-        },
-        _ => return bytes,
-    };
-    let rest = &bytes[open..];
-    let mut i = 0;
-    while i < rest.len() {
-        if rest[i] == b'\\' {
-            i += 2;
+/// Join lines ending in a backslash, so `apt-get install \` keeps the packages
+/// on the next line as arguments. Docker also ignores blank (or comment-only)
+/// lines inside a continuation; in a shell they end the command.
+fn join_continued_lines(content: &str, docker: bool) -> Cow<'_, str> {
+    if !content.contains('\\') {
+        return Cow::Borrowed(content);
+    }
+    let mut joined = String::with_capacity(content.len());
+    let mut continued = false;
+    for line in content.split('\n') {
+        let line = if docker {
+            line.trim_end()
+        } else {
+            line.strip_suffix('\r').unwrap_or(line)
+        };
+        if docker && continued && line.is_empty() {
             continue;
         }
-        if rest[i] == close {
-            return &rest[..i];
+        let backslashes = line.bytes().rev().take_while(|&b| b == b'\\').count();
+        continued = backslashes % 2 == 1;
+        if continued {
+            joined.push_str(&line[..line.len() - 1]);
+        } else {
+            joined.push_str(line);
+            joined.push('\n');
         }
-        i += 1;
     }
-    rest
+    Cow::Owned(joined)
 }
 
-/// Find shell-out calls in a line of Ruby/Groovy code: `sh "..."`, `system(...)`,
-/// `exec ...` and backtick literals. Only matches the keyword as a standalone
-/// identifier outside of string literals, so `desc "Flush redis cache"` or
-/// `task :sh` are not mistaken for commands.
-fn ruby_shell_calls<'a>(line: &'a [u8], keywords: &[&[u8]], backticks: bool) -> Vec<&'a [u8]> {
-    let mut calls = Vec::new();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < line.len() {
-        let b = line[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
+/// Terminators of the heredocs opened on a shell line (`<<EOF`, `<<-'EOF'`).
+fn heredoc_tags(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut tags = Vec::new();
+    let mut from = 0;
+    while let Some(found) = line[from..].find("<<") {
+        let mut i = from + found + 2;
+        if bytes.get(i) == Some(&b'<') {
+            from = i + 1; // here-string
             continue;
         }
-        match b {
-            b'"' | b'\'' => {
-                quote = Some(b);
-                i += 1;
+        if bytes.get(i) == Some(&b'-') {
+            i += 1;
+        }
+        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\\' | b'\'' | b'"')) {
+            i += 1;
+        }
+        let start = i;
+        while bytes.get(i).is_some_and(|&b| is_ident_byte(b)) {
+            i += 1;
+        }
+        if i > start && !bytes[start].is_ascii_digit() {
+            tags.push(&line[start..i]);
+        }
+        from = i;
+    }
+    tags
+}
+
+/// Whether a heredoc on this line is run as a script (`bash <<EOF`,
+/// `ssh host <<EOF`) rather than used as data (`cat <<EOF > config`).
+fn feeds_a_shell(line: &str) -> bool {
+    line.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
+        .map(|word| word.rsplit('/').next().unwrap_or(word))
+        .any(|word| word == "ssh" || SHELLS.contains(&word))
+}
+
+/// Unique command words of one script.
+#[derive(Default)]
+struct CommandWords(HashSet<String>);
+
+impl CommandWords {
+    fn line(&mut self, command: &str) {
+        let mut words = Vec::new();
+        collect_command_words(command, &mut words, 0, false);
+        self.0.extend(words.into_iter().map(str::to_owned));
+    }
+
+    /// Shell source. Heredoc bodies are skipped unless a shell runs them.
+    fn shell(&mut self, source: &str) {
+        self.shell_with(source, |line| Some(line));
+    }
+
+    fn shell_with(&mut self, source: &str, command: impl Fn(&str) -> Option<&str>) {
+        let joined = join_continued_lines(source, false);
+        let mut lines = joined.split('\n');
+        while let Some(line) = lines.next() {
+            let Some(command) = command(line) else {
+                continue;
+            };
+            self.line(command);
+            for tag in heredoc_tags(command) {
+                let Some(length) = lines.clone().position(|body| body.trim() == tag) else {
+                    continue;
+                };
+                let runs = feeds_a_shell(command);
+                for body in lines.by_ref().take(length) {
+                    if runs {
+                        self.line(body);
+                    }
+                }
+                lines.next();
+            }
+        }
+    }
+
+    /// An argument vector such as `["bundle", "exec", "puma"]`.
+    fn argv<'t>(&mut self, tokens: impl IntoIterator<Item = &'t str>) {
+        let mut words = Vec::new();
+        let mut parser = CommandParser::new(&mut words, 0, false);
+        for token in tokens {
+            parser.consume(token, false);
+        }
+        self.0.extend(words.into_iter().map(str::to_owned));
+    }
+
+    fn docker(&mut self, source: &str) {
+        let joined = join_continued_lines(source, true);
+        let mut lines = joined.split('\n');
+        while let Some(line) = lines.next() {
+            let mut rest = line.trim();
+            let mut instruction = "";
+            while instruction.is_empty() || instruction.eq_ignore_ascii_case("ONBUILD") {
+                let Some((word, tail)) = rest.split_once(char::is_whitespace) else {
+                    break;
+                };
+                (instruction, rest) = (word, tail.trim_start());
+            }
+            let runs_command = ["RUN", "CMD", "ENTRYPOINT"]
+                .iter()
+                .any(|name| instruction.eq_ignore_ascii_case(name));
+            // `RUN --mount=type=cache,target=/x bundle exec …`
+            while rest.starts_with("--") {
+                rest = rest
+                    .split_once(char::is_whitespace)
+                    .map_or("", |(_, tail)| tail.trim_start());
+            }
+            if runs_command {
+                match serde_json::from_str::<Vec<String>>(rest) {
+                    Ok(argv) => self.argv(argv.iter().map(String::as_str)),
+                    Err(_) => self.line(rest),
+                }
+            }
+            // `RUN <<EOF` runs its body; `COPY <<EOF /file` writes it.
+            for tag in heredoc_tags(rest) {
+                let Some(length) = lines.clone().position(|body| body.trim() == tag) else {
+                    continue;
+                };
+                let runs = runs_command && (rest.starts_with("<<") || feeds_a_shell(rest));
+                for body in lines.by_ref().take(length) {
+                    if runs {
+                        self.line(body);
+                    }
+                }
+                lines.next();
+            }
+        }
+    }
+
+    /// Rake tasks and Ruby scripts: strings and heredocs handed to a shell.
+    fn ruby(&mut self, source: &str) {
+        let mut lines = source.split('\n');
+        while let Some(line) = lines.next() {
+            for call in ruby_shell_calls(line) {
+                match call {
+                    ShellCall::Text(command) => self.line(command),
+                    ShellCall::Argv(tokens) => self.argv(tokens),
+                    ShellCall::Heredoc(tag) => {
+                        let Some(length) = lines.clone().position(|body| body.trim() == tag) else {
+                            continue;
+                        };
+                        for body in lines.by_ref().take(length) {
+                            self.line(body);
+                        }
+                        lines.next();
+                    }
+                }
+            }
+        }
+    }
+
+    /// `sh 'cmd'`, `sh(script: "cmd")` and multi-line `sh ''' … '''` steps.
+    fn jenkins(&mut self, source: &str) {
+        let bytes = source.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if matches!(bytes[i], b'"' | b'\'') {
+                i = groovy_string(source, i).1;
                 continue;
             }
-            b'`' if backticks => {
+            let boundary = i == 0 || !(is_ident_byte(bytes[i - 1]) || bytes[i - 1] == b'.');
+            let keyword = ["sh", "bat", "powershell", "pwsh"]
+                .into_iter()
+                .find(|kw| boundary && source.as_bytes()[i..].starts_with(kw.as_bytes()));
+            let Some(keyword) = keyword else {
+                i += 1;
+                continue;
+            };
+            i += keyword.len();
+            if !matches!(bytes.get(i), Some(b' ' | b'\t' | b'(')) {
+                continue;
+            }
+            let mut argument = source[i..].trim_start_matches([' ', '\t', '(', '\r', '\n']);
+            // `sh(returnStatus: true, script: '…')`
+            if !argument.starts_with(['"', '\'']) {
+                let line = argument.split('\n').next().unwrap_or(argument);
+                if let Some(at) = line.find("script:") {
+                    argument = argument[at + "script:".len()..].trim_start();
+                }
+            }
+            let start = source.len() - argument.len();
+            if matches!(bytes.get(start), Some(b'"' | b'\'')) {
+                let (command, end) = groovy_string(source, start);
+                self.shell(command);
+                i = end;
+            }
+        }
+    }
+
+    /// CI YAML: the values of command keys, wherever they are nested.
+    fn yaml(&mut self, content: &[u8], compose: bool) {
+        use serde::Deserialize;
+        let mut documents = Vec::new();
+        for document in serde_yaml::Deserializer::from_slice(content) {
+            match serde_yaml::Value::deserialize(document) {
+                Ok(value) => documents.push(value),
+                // Templated files (ERB, Helm, duplicate merge keys) are common
+                // enough in CI directories to read them line by line instead.
+                Err(_) => {
+                    let stripped = strip_comment_lines(content);
+                    self.yaml_lines(&String::from_utf8_lossy(&stripped));
+                    return;
+                }
+            }
+        }
+        for document in &documents {
+            self.yaml_value(document, compose);
+        }
+    }
+
+    fn yaml_value(&mut self, value: &serde_yaml::Value, compose: bool) {
+        use serde_yaml::Value;
+        match value {
+            Value::Mapping(entries) => {
+                for (key, value) in entries {
+                    match key.as_str() {
+                        Some(key) if COMMAND_KEYS.contains(&key) => {
+                            self.yaml_command(value, compose)
+                        }
+                        _ => self.yaml_value(value, compose),
+                    }
+                }
+            }
+            Value::Sequence(items) => items.iter().for_each(|item| self.yaml_value(item, compose)),
+            Value::Tagged(tagged) => self.yaml_value(&tagged.value, compose),
+            _ => {}
+        }
+    }
+
+    fn yaml_command(&mut self, value: &serde_yaml::Value, compose: bool) {
+        use serde_yaml::Value;
+        match value {
+            Value::String(command) => self.shell(command),
+            Value::Sequence(items) => {
+                let words: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+                // Elsewhere a list holds one command per item, unless it spells
+                // out an exec form such as `["bundle", "exec", "sidekiq"]`.
+                let exec_form = match words[..] {
+                    ["bundle", "exec", ..] => true,
+                    [shell, option, ..] => SHELLS.contains(&shell) && option.starts_with('-'),
+                    _ => false,
+                };
+                if words.len() == items.len() && (compose || exec_form) {
+                    self.argv(words);
+                } else {
+                    items
+                        .iter()
+                        .for_each(|item| self.yaml_command(item, compose));
+                }
+            }
+            // CircleCI: `run: { name: …, command: … }`.
+            Value::Mapping(_) => self.yaml_value(value, compose),
+            Value::Tagged(tagged) => self.yaml_command(&tagged.value, compose),
+            _ => {}
+        }
+    }
+
+    /// Line-based reader for CI files that are not valid YAML.
+    fn yaml_lines(&mut self, source: &str) {
+        // Column of the open command key, and whether its value is a block
+        // scalar (every nested line is shell) or a list/map of commands.
+        let mut open: Option<(usize, bool)> = None;
+        for line in source.split('\n') {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            let (item, in_list) = match trimmed.strip_prefix("- ") {
+                Some(item) => (item.trim_start(), true),
+                None => (trimmed, false),
+            };
+            let nested = open.filter(|&(column, block)| {
+                indent > column || (!block && in_list && indent == column)
+            });
+            if let Some((_, true)) = nested {
+                self.line(trimmed);
+                continue;
+            }
+            let command = COMMAND_KEYS
+                .iter()
+                .find_map(|key| item.strip_prefix(key)?.strip_prefix(':'))
+                .map(str::trim);
+            match command {
+                Some(command) => {
+                    let block = command.starts_with(['|', '>'])
+                        && command[1..]
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'));
+                    if block || command.is_empty() {
+                        // Column of the key itself, past any `- `.
+                        open = Some((indent + trimmed.len() - item.len(), block));
+                    } else {
+                        self.yaml_scalar(command);
+                    }
+                }
+                None if nested.is_none() => open = None,
+                // `name: Lint` next to a nested `command:` is prose.
+                None if !is_yaml_entry(item) => self.yaml_scalar(item),
+                None => {}
+            }
+        }
+    }
+
+    fn yaml_scalar(&mut self, scalar: &str) {
+        match serde_yaml::from_str::<serde_yaml::Value>(scalar) {
+            Ok(value) if !value.is_mapping() => self.yaml_command(&value, false),
+            _ => self.line(scalar),
+        }
+    }
+}
+
+/// Keys whose values are commands in the supported CI and task files.
+const COMMAND_KEYS: &[&str] = &[
+    "run",
+    "script",
+    "before_script",
+    "after_script",
+    "before_install",
+    "install",
+    "after_success",
+    "cmds",
+    "cmd",
+    "commands",
+    "command",
+    "entrypoint",
+    "bash",
+    "pwsh",
+    "powershell",
+];
+
+fn is_yaml_entry(item: &str) -> bool {
+    item.split_once(':').is_some_and(|(key, rest)| {
+        (rest.is_empty() || rest.starts_with(' '))
+            && key
+                .bytes()
+                .all(|b| is_ident_byte(b) || matches!(b, b'-' | b'.'))
+    })
+}
+
+/// Content and end offset of the Groovy string opening at `start`.
+fn groovy_string(source: &str, start: usize) -> (&str, usize) {
+    let quote = &source[start..start + 1];
+    let triple = quote.repeat(3);
+    let delimiter = if source[start..].starts_with(&triple) {
+        triple.as_str()
+    } else {
+        quote
+    };
+    let body = start + delimiter.len();
+    let bytes = source.as_bytes();
+    let mut i = body;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+        } else if bytes[i..].starts_with(delimiter.as_bytes()) {
+            return (&source[body..i], i + delimiter.len());
+        } else if bytes[i] == b'\n' && delimiter.len() == 1 {
+            break;
+        } else {
+            i += 1;
+        }
+    }
+    let end = i.min(bytes.len());
+    (source.get(body..end).unwrap_or_default(), end)
+}
+
+/// A command found in Ruby code.
+#[derive(Debug, PartialEq, Eq)]
+enum ShellCall<'a> {
+    Text(&'a str),
+    Argv(Vec<&'a str>),
+    /// The command is the heredoc ending at this terminator.
+    Heredoc(&'a str),
+}
+
+/// End offset and content of the Ruby string (or `%w[]` list) at `start`.
+fn ruby_literal(line: &str, start: usize) -> Option<(&str, usize, bool)> {
+    let bytes = line.as_bytes();
+    let (open, close, list) = match bytes.get(start)? {
+        quote @ (b'"' | b'\'') => (1, *quote, false),
+        b'%' => {
+            let (kind, skip) = match bytes.get(start + 1)? {
+                kind @ (b'w' | b'W' | b'q' | b'Q' | b'x') => (*kind, 2),
+                _ => (b'Q', 1),
+            };
+            let close = match bytes.get(start + skip)? {
+                b'(' => b')',
+                b'[' => b']',
+                b'{' => b'}',
+                _ => return None,
+            };
+            (skip + 1, close, matches!(kind, b'w' | b'W'))
+        }
+        _ => return None,
+    };
+    let body = start + open;
+    let mut i = body;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b if b == close => return Some((&line[body..i], i + 1, list)),
+            _ => i += 1,
+        }
+    }
+    // Unterminated on this line: the literal continues on the next one.
+    Some((line.get(body..).unwrap_or_default(), bytes.len(), list))
+}
+
+/// Comma-separated string literals from `start`, and where they end.
+fn literal_run(line: &str, start: usize) -> (Vec<&str>, usize) {
+    let mut run = Vec::new();
+    let mut end = start;
+    let mut next = start;
+    while let Some((content, after, list)) = ruby_literal(line, next) {
+        if list {
+            run.extend(content.split_whitespace());
+        } else {
+            run.push(content);
+        }
+        end = after;
+        let rest = line[after..].trim_start();
+        let Some(rest) = rest.strip_prefix(',') else {
+            break;
+        };
+        next = line.len() - rest.trim_start().len();
+    }
+    (run, end)
+}
+
+/// Commands a line of Ruby hands to a shell: `sh "…"`, `system!(…)`, `exec …`,
+/// backticks, and any string that is itself a `bundle exec` command line or
+/// argument list (`Open3.capture2e("bundle", "exec", "rubocop")`). Keywords
+/// inside other strings (`desc "Flush redis cache"`) or symbols are ignored.
+fn ruby_shell_calls(line: &str) -> Vec<ShellCall<'_>> {
+    let bytes = line.as_bytes();
+    let mut calls = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if bytes[i..].starts_with(b"%x") => {
+                if let Some((command, end, _)) = ruby_literal(line, i) {
+                    calls.push(ShellCall::Text(command));
+                    i = end;
+                    continue;
+                }
+            }
+            b'"' | b'\'' | b'%' => {
+                let (run, end) = literal_run(line, i);
+                if let Some(at) = run.windows(3).position(|w| w[..2] == ["bundle", "exec"]) {
+                    calls.push(ShellCall::Argv(run[at..].to_vec()));
+                }
+                calls.extend(
+                    run.iter()
+                        .filter(|text| text.starts_with("bundle exec "))
+                        .map(|text| ShellCall::Text(text)),
+                );
+                i = end.max(i + 1);
+                continue;
+            }
+            b'`' => {
                 let rest = &line[i + 1..];
-                let end = memchr::memchr(b'`', rest).unwrap_or(rest.len());
-                calls.push(&rest[..end]);
+                let end = rest.find('`').unwrap_or(rest.len());
+                calls.push(ShellCall::Text(&rest[..end]));
                 i += end + 2;
                 continue;
             }
             _ => {}
         }
         let boundary = i == 0 || {
-            let prev = line[i - 1];
+            let prev = bytes[i - 1];
             !is_ident_byte(prev) && !matches!(prev, b'.' | b':' | b'@' | b'$')
         };
-        if boundary {
-            if let Some(kw) = keywords.iter().find(|kw| line[i..].starts_with(kw)) {
-                let after = i + kw.len();
-                if matches!(line.get(after), Some(b' ' | b'\t' | b'(')) {
-                    let mut j = after;
-                    while j < line.len() && matches!(line[j], b' ' | b'\t' | b'(') {
-                        j += 1;
-                    }
-                    calls.push(literal_argument(&line[j..]));
-                    i = after;
-                    continue;
+        let keyword = ["sh", "system", "exec"]
+            .into_iter()
+            .find(|kw| boundary && bytes[i..].starts_with(kw.as_bytes()));
+        if let Some(keyword) = keyword {
+            let mut after = i + keyword.len();
+            if bytes.get(after) == Some(&b'!') {
+                after += 1;
+            }
+            if matches!(bytes.get(after), Some(b' ' | b'\t' | b'(')) {
+                let argument = line[after..].trim_start_matches([' ', '\t', '(']);
+                let start = line.len() - argument.len();
+                let (run, end) = literal_run(line, start);
+                match run[..] {
+                    [] => match heredoc_opener(argument) {
+                        Some(tag) => calls.push(ShellCall::Heredoc(tag)),
+                        None => calls.push(ShellCall::Text(argument)),
+                    },
+                    [command] => calls.push(ShellCall::Text(command)),
+                    [command, ..] if command.contains(' ') => calls.push(ShellCall::Text(command)),
+                    _ => calls.push(ShellCall::Argv(run)),
                 }
+                i = end.max(after);
+                continue;
             }
         }
-        i += 1;
+        // Step over a whole character: `line` is sliced at these offsets.
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
     }
     calls
+}
+
+/// `<<~CMD` as the first argument of a shell call.
+fn heredoc_opener(argument: &str) -> Option<&str> {
+    argument.strip_prefix("<<")?;
+    heredoc_tags(&argument.replace('~', "-")).first()?;
+    let start = argument.find(|c: char| c.is_ascii_alphabetic() || c == '_')?;
+    let tag = &argument[start..];
+    let end = tag
+        .bytes()
+        .position(|b| !is_ident_byte(b))
+        .unwrap_or(tag.len());
+    Some(&tag[..end])
 }
 
 fn mise_commands(rel_path: &str, content: &[u8]) -> Vec<String> {
@@ -298,216 +836,114 @@ fn mise_commands(rel_path: &str, content: &[u8]) -> Vec<String> {
     commands
 }
 
-enum CommandSlice<'a> {
-    Shell(&'a [u8]),
-    Yaml(&'a [u8]),
-    Docker(&'a [u8]),
-}
-
-fn is_dockerfile(name: &str) -> bool {
-    matches!(name, "Dockerfile" | "Earthfile") || name.starts_with("Dockerfile.")
-}
-
-fn join_docker_lines(content: &[u8]) -> Cow<'_, [u8]> {
-    if !content.contains(&b'\\') {
-        return Cow::Borrowed(content);
-    }
-    let mut joined = Vec::with_capacity(content.len());
-    let mut continued = false;
-    for line in content.split(|&b| b == b'\n') {
-        let line = line.trim_ascii_end();
-        if continued && line.is_empty() {
-            continue;
-        }
-        if let Some(prefix) = line.strip_suffix(b"\\") {
-            joined.extend_from_slice(prefix);
-            continued = true;
-        } else {
-            joined.extend_from_slice(line);
-            joined.push(b'\n');
-            continued = false;
-        }
-    }
-    Cow::Owned(joined)
-}
-
-fn command_slices<'a>(rel_path: &str, content: &'a [u8], ruby: bool) -> Vec<CommandSlice<'a>> {
-    let normalized = rel_path.replace('\\', "/");
-    let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
-    let is_shell = normalized.starts_with("script/")
-        || normalized.starts_with("scripts/")
-        || normalized.starts_with("bin/")
-        || (!normalized.contains('/')
-            && (file_name.ends_with(".sh")
-                || file_name.ends_with(".bash")
-                || file_name.ends_with(".bats")));
-    let is_make = matches!(file_name, "Makefile" | "makefile" | "GNUmakefile");
-    let is_just = matches!(file_name, "Justfile" | "justfile" | ".justfile");
-    let is_rake = file_name == "Rakefile" || file_name.ends_with(".rake");
-    let is_jenkins = file_name == "Jenkinsfile" || file_name.starts_with("Jenkinsfile.");
-    let is_procfile = file_name == "Procfile" || file_name.starts_with("Procfile.");
-    let is_docker = is_dockerfile(file_name);
-    let is_yaml = file_name.ends_with(".yml") || file_name.ends_with(".yaml");
-
-    let mut slices = Vec::new();
-    // (indent of the line that opened the block, column of a compact list)
-    let mut yaml_block: Option<(usize, Option<usize>)> = None;
-    for line in content.split(|b| *b == b'\n') {
-        let indent = line
-            .iter()
-            .position(|b| !b.is_ascii_whitespace())
-            .unwrap_or(line.len());
-        let trimmed = &line[indent..];
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if is_yaml {
-            if let Some((block_indent, compact_col)) = yaml_block {
-                let compact_item = compact_col == Some(indent) && trimmed.starts_with(b"- ");
-                if indent > block_indent || compact_item {
-                    if compact_col.is_some() {
-                        slices.push(CommandSlice::Yaml(
-                            trimmed.strip_prefix(b"- ").unwrap_or(trimmed),
-                        ));
-                    } else {
-                        slices.push(CommandSlice::Shell(trimmed));
-                    }
-                    continue;
-                }
-                yaml_block = None;
-            }
-        }
-
-        if is_rake || ruby {
-            slices.extend(
-                ruby_shell_calls(trimmed, &[b"sh", b"system", b"exec"], true)
-                    .into_iter()
-                    .map(CommandSlice::Shell),
-            );
-            continue;
-        }
-        if (is_shell && !is_docker)
-            || (is_make && line.first() == Some(&b'\t'))
-            || (is_just && indent > 0)
-        {
-            slices.push(CommandSlice::Shell(trimmed));
-            continue;
-        }
-        if is_jenkins {
-            slices.extend(
-                ruby_shell_calls(trimmed, &[b"sh"], false)
-                    .into_iter()
-                    .map(CommandSlice::Shell),
-            );
-            continue;
-        }
-
-        let Ok(text) = std::str::from_utf8(trimmed) else {
-            continue;
-        };
-        if is_docker {
-            if let Some(command) = ["RUN ", "CMD ", "ENTRYPOINT "]
-                .iter()
-                .find_map(|prefix| text.strip_prefix(prefix))
-            {
-                slices.push(CommandSlice::Docker(command.trim_start().as_bytes()));
-            }
-        } else if is_procfile {
-            if let Some((_, command)) = text.split_once(':') {
-                slices.push(CommandSlice::Shell(command.trim_start().as_bytes()));
-            }
-        } else if is_yaml {
-            let (item, item_offset) = match text.strip_prefix("- ") {
-                Some(item) => (item, 2),
-                None => (text, 0),
-            };
-            if let Some(command) = [
-                "run:",
-                "script:",
-                "cmds:",
-                "commands:",
-                "command:",
-                "entrypoint:",
-            ]
-            .iter()
-            .find_map(|key| item.strip_prefix(key))
-            {
-                let command = command.trim();
-                let is_block = command
-                    .as_bytes()
-                    .split_first()
-                    .is_some_and(|(first, rest)| {
-                        (*first == b'|' || *first == b'>')
-                            && rest
-                                .iter()
-                                .all(|b| b.is_ascii_digit() || *b == b'+' || *b == b'-')
-                    });
-                if is_block {
-                    yaml_block = Some((indent, None));
-                } else if command.is_empty() {
-                    // `script:` followed by a list may put its `- item`s at the
-                    // same column as the key (GitLab's compact style).
-                    yaml_block = Some((indent, Some(indent + item_offset)));
-                } else {
-                    slices.push(CommandSlice::Yaml(command.as_bytes()));
-                }
-            }
-        }
-    }
-    slices
-}
-
 /// Wrappers that run the following word as the actual command.
 const COMMAND_PREFIXES: &[&str] = &[
     "sudo", "time", "nohup", "exec", "env", "command", "nice", "then", "do", "else", "if", "elif",
     "while", "until", "!", "{", "xargs",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Position {
     Start,
     Prefix,
     Bundle,
+    /// After `bundle exec`: the next word is a gem's executable.
+    BundleExec,
     Debugger,
     ShellOptions,
+    ShellOptionValue,
     ShellScript,
     Arguments,
+    /// `echo` and `printf` arguments are text, never a command.
+    Text,
 }
 
-impl Position {
-    // Shell lines and Docker exec-form arrays share the same forwarding rules.
-    fn consume<'a>(&mut self, token: &'a str, words: &mut Vec<&'a str>, depth: usize) {
+/// Tracks which word of a command line is run as a command. Shell lines and
+/// exec-form arrays share the same forwarding rules.
+struct CommandParser<'a, 'w> {
+    words: &'w mut Vec<&'a str>,
+    position: Position,
+    depth: usize,
+    /// Reading a quoted argument: `ssh host "bundle exec rake"` runs a command,
+    /// `log "rake is slow"` doesn't, so only `bundle exec` counts.
+    bundled_only: bool,
+}
+
+impl<'a, 'w> CommandParser<'a, 'w> {
+    fn new(words: &'w mut Vec<&'a str>, depth: usize, bundled_only: bool) -> Self {
+        CommandParser {
+            words,
+            position: Position::Start,
+            depth,
+            bundled_only,
+        }
+    }
+
+    fn nested(&mut self, command: &'a str, bundled_only: bool) {
+        if self.depth < 8 {
+            let bundled_only = bundled_only || self.bundled_only;
+            collect_command_words(command, self.words, self.depth + 1, bundled_only);
+        }
+    }
+
+    fn consume(&mut self, token: &'a str, quoted: bool) {
         use Position::*;
-        match self {
-            Arguments => return,
+        let word = token.rsplit('/').next().unwrap_or(token);
+        match self.position {
+            Text => return,
+            // `docker compose run web bundle exec rspec`, `timeout 60 bundle exec …`:
+            // the wrapper's grammar is unknown, but these words are unambiguous.
+            Arguments => {
+                if self.bundled_only {
+                    return;
+                }
+                if quoted {
+                    if token.contains("bundle") {
+                        self.nested(token, true);
+                    }
+                } else if matches!(word, "bundle" | "bundler") {
+                    self.position = Bundle;
+                } else if SHELLS.contains(&word) {
+                    self.position = ShellOptions;
+                }
+                return;
+            }
             Bundle => {
-                *self = if token == "exec" { Prefix } else { Arguments };
+                self.position = if token == "exec" {
+                    BundleExec
+                } else {
+                    Arguments
+                };
                 return;
             }
             Debugger => {
                 if token == "--" {
-                    *self = Start;
+                    self.position = Start;
                 }
                 return;
             }
             ShellOptions => {
-                *self = match token.strip_prefix('-') {
+                self.position = match token.strip_prefix('-') {
                     Some(flags) if flags.starts_with('-') => Arguments,
                     Some(flags) if flags.contains('c') => ShellScript,
+                    // `bash -eo pipefail -c '…'`
+                    Some(flags) if flags.contains('o') => ShellOptionValue,
                     Some(_) => ShellOptions,
                     None => Arguments,
                 };
                 return;
             }
-            ShellScript => {
-                *self = Arguments;
-                if depth < 8 {
-                    collect_command_words(token, words, depth + 1);
-                }
+            ShellOptionValue => {
+                self.position = ShellOptions;
                 return;
             }
-            Prefix if token.starts_with('-') => return,
-            Start | Prefix => {}
+            ShellScript => {
+                self.position = Arguments;
+                self.nested(token, false);
+                return;
+            }
+            Prefix | BundleExec if token.starts_with('-') => return,
+            Start | Prefix | BundleExec => {}
         }
         if token.split_once('=').is_some_and(|(name, _)| {
             !name.is_empty()
@@ -516,36 +952,69 @@ impl Position {
         }) {
             return;
         }
-        let word = token.rsplit('/').next().unwrap_or(token);
+        let bundled = self.position == BundleExec;
         if COMMAND_PREFIXES.contains(&word) {
-            *self = Prefix;
+            if !bundled {
+                self.position = Prefix;
+            }
             return;
         }
-        *self = match word {
-            "bundle" => Bundle,
+        self.position = match word {
+            "bundle" | "bundler" => Bundle,
             "rdbg" => Debugger,
             "thrust" => Prefix,
-            "sh" | "bash" => ShellOptions,
+            "echo" | "printf" => Text,
+            _ if SHELLS.contains(&word) => ShellOptions,
             _ => Arguments,
         };
-        if !word.is_empty() {
-            words.push(word);
+        if !word.is_empty() && (bundled || !self.bundled_only) {
+            self.words.push(word);
         }
     }
 }
 
+#[cfg(test)]
 fn command_words(command: &[u8]) -> Vec<&str> {
-    let Ok(command) = std::str::from_utf8(command) else {
-        return Vec::new();
-    };
     let mut words = Vec::new();
-    collect_command_words(command, &mut words, 0);
+    if let Ok(command) = std::str::from_utf8(command) {
+        collect_command_words(command, &mut words, 0, false);
+    }
     words
 }
 
-fn collect_command_words<'a>(command: &'a str, words: &mut Vec<&'a str>, depth: usize) {
+/// End of the `$( … )` substitution whose body starts at `start`.
+fn substitution_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 1;
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        match (bytes[i], quote) {
+            (b'\\', Some(b'"') | None) => i += 1,
+            (b, Some(open)) if b == open => quote = None,
+            (_, Some(_)) => {}
+            (b @ (b'"' | b'\''), None) => quote = Some(b),
+            (b'(', None) => depth += 1,
+            (b')', None) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn collect_command_words<'a>(
+    command: &'a str,
+    words: &mut Vec<&'a str>,
+    depth: usize,
+    bundled_only: bool,
+) {
     let bytes = command.as_bytes();
-    let mut position = Position::Start;
+    let mut parser = CommandParser::new(words, depth, bundled_only);
     let mut quote: Option<u8> = None;
     let mut token_start: Option<usize> = None;
     let mut i = 0;
@@ -555,6 +1024,14 @@ fn collect_command_words<'a>(command: &'a str, words: &mut Vec<&'a str>, depth: 
             if b == b'\\' && q == b'"' {
                 i += 2;
                 continue;
+            }
+            // `VERSION="$(bundle exec foo --version)"` runs foo.
+            if q == b'"' && b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                if let Some(end) = substitution_end(bytes, i + 2) {
+                    parser.nested(&command[i + 2..end], false);
+                    i = end + 1;
+                    continue;
+                }
             }
             if b == q {
                 quote = None;
@@ -566,26 +1043,30 @@ fn collect_command_words<'a>(command: &'a str, words: &mut Vec<&'a str>, depth: 
             i += memchr::memchr(b'\n', &bytes[i..]).unwrap_or(bytes.len() - i);
             continue;
         }
+        // `it\'s` doesn't open a quote.
+        if b == b'\\' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+            token_start.get_or_insert(i);
+            i += 2;
+            continue;
+        }
         let is_separator = matches!(b, b';' | b'|' | b'&' | b'(' | b')' | b'`' | b'\n');
         if b.is_ascii_whitespace() || is_separator {
             if let Some(start) = token_start.take() {
                 let token = command[start..i].trim_start_matches('@');
-                let token = match token.as_bytes() {
-                    [b'"', .., b'"'] | [b'\'', .., b'\''] => &token[1..token.len() - 1],
-                    _ => token,
+                let (token, quoted) = match token.as_bytes() {
+                    [b'"', .., b'"'] | [b'\'', .., b'\''] => (&token[1..token.len() - 1], true),
+                    _ => (token, false),
                 };
-                position.consume(token, words, depth);
+                parser.consume(token, quoted);
             }
             if is_separator {
-                position = Position::Start;
+                parser.position = Position::Start;
             }
         } else {
             if b == b'"' || b == b'\'' {
                 quote = Some(b);
             }
-            if token_start.is_none() {
-                token_start = Some(i);
-            }
+            token_start.get_or_insert(i);
         }
         i += 1;
     }
@@ -711,70 +1192,90 @@ impl<'a> CommandResolver<'a> {
     }
 }
 
-pub(crate) fn script_commands(rel_path: &str, content: &[u8]) -> Vec<String> {
-    let mut words = HashSet::new();
-    let normalized = rel_path.replace('\\', "/");
-    let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
-    let is_mise = matches!(file_name, "mise.toml" | ".mise.toml");
-    let ruby = crate::scanner::has_ruby_shebang(content);
+/// What a script contributes before gem names are known.
+#[derive(Debug, Default)]
+pub(crate) struct ScriptFacts {
+    /// Unique words in command position.
+    pub commands: Vec<String>,
+    /// Formatter classes named on a command line (`--format RspecJunitFormatter`).
+    pub constants: Vec<String>,
+    /// `--require` options in `.rspec` files.
+    pub requires: Vec<String>,
+}
 
-    // Parse TOML before stripping shell comments so multiline strings
-    // and escapes retain their TOML meaning.
-    let mise = is_mise.then(|| mise_commands(rel_path, content));
-    let stripped = if is_mise {
-        Cow::Borrowed(content)
-    } else {
-        strip_comment_lines(content)
-    };
-    let joined;
-    let stripped: &[u8] = if is_dockerfile(file_name) {
-        joined = join_docker_lines(&stripped);
-        &joined
-    } else {
-        &stripped
-    };
-
+pub(crate) fn script_facts(kind: ScriptKind, rel_path: &str, content: &[u8]) -> ScriptFacts {
+    use ScriptKind::*;
     // Only words in command position count: arguments such as
     // `apt-get install -y git curl` must not credit `git`/`curl` gems.
-    let commands = match &mise {
-        Some(commands) => commands
+    let mut words = CommandWords::default();
+    let mut facts = ScriptFacts::default();
+    let stripped = strip_comment_lines(content);
+    let source = String::from_utf8_lossy(&stripped);
+    match kind {
+        Shell => words.shell(&source),
+        Make => words.shell_with(&source, |line| line.strip_prefix('\t').map(recipe_command)),
+        Just => words.shell_with(&source, |line| {
+            line.starts_with([' ', '\t']).then(|| recipe_command(line))
+        }),
+        Ruby => words.ruby(&source),
+        Jenkins => words.jenkins(&source),
+        Procfile => {
+            for (_, command) in source.lines().filter_map(|line| line.split_once(':')) {
+                words.line(command);
+            }
+        }
+        Docker => words.docker(&source),
+        // YAML and TOML decide for themselves what a comment is.
+        Yaml | Compose => words.yaml(content, kind == Compose),
+        Mise => mise_commands(rel_path, content)
             .iter()
-            .map(|command| CommandSlice::Shell(command.as_bytes()))
-            .collect(),
-        None => command_slices(rel_path, stripped, ruby),
-    };
-    for command in commands {
-        let command = match command {
-            CommandSlice::Yaml(command) if matches!(command.first(), Some(b'"' | b'\'')) => {
-                match serde_yaml::from_slice::<String>(command) {
-                    Ok(command) => Cow::Owned(command.into_bytes()),
-                    Err(error) => {
-                        eprintln!("Warning: cannot parse YAML command in {rel_path}: {error}");
-                        continue;
-                    }
-                }
-            }
-            CommandSlice::Docker(command) | CommandSlice::Yaml(command)
-                if command.starts_with(b"[") =>
-            {
-                if let Ok(argv) = serde_json::from_slice::<Vec<String>>(command) {
-                    let mut position = Position::Start;
-                    let mut candidates = Vec::new();
-                    for token in &argv {
-                        position.consume(token, &mut candidates, 0);
-                    }
-                    words.extend(candidates.into_iter().map(str::to_owned));
-                    continue;
-                }
-                Cow::Borrowed(command)
-            }
-            CommandSlice::Shell(command)
-            | CommandSlice::Yaml(command)
-            | CommandSlice::Docker(command) => Cow::Borrowed(command),
-        };
-        words.extend(command_words(&command).into_iter().map(str::to_owned));
+            .for_each(|command| words.shell(command)),
+        RspecOptions => rspec_options(&source, &mut facts),
+        Sniff => {}
     }
-    words.into_iter().collect()
+    facts.constants.extend(formatter_constants(&source));
+    facts.commands = words.0.into_iter().collect();
+    facts
+}
+
+/// A Make or Just recipe line without its `@` (quiet), `-` (ignore errors) and
+/// `+` (always run) markers.
+fn recipe_command(line: &str) -> &str {
+    line.trim_start_matches([' ', '\t', '@', '-', '+'])
+}
+
+fn rspec_options(source: &str, facts: &mut ScriptFacts) {
+    let mut tokens = source.split_whitespace();
+    while let Some(token) = tokens.next() {
+        match token {
+            "-f" => facts
+                .constants
+                .extend(tokens.next().and_then(constant_name)),
+            "-r" | "--require" => facts.requires.extend(tokens.next().map(str::to_owned)),
+            _ => {}
+        }
+    }
+}
+
+fn formatter_constants(source: &str) -> Vec<String> {
+    source
+        .match_indices("--format")
+        .filter_map(|(at, flag)| {
+            let value = source[at + flag.len()..].strip_prefix([' ', '='])?;
+            constant_name(value.trim_start_matches([' ', '"', '\'']))
+        })
+        .collect()
+}
+
+/// The leading `Foo::Bar` of `value`; built-in formatters are lowercase.
+fn constant_name(value: &str) -> Option<String> {
+    let end = value
+        .bytes()
+        .position(|b| !(is_ident_byte(b) || b == b':'))
+        .unwrap_or(value.len());
+    let name = value[..end].trim_end_matches(':');
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        .then(|| name.to_owned())
 }
 
 pub fn scan_scripts_for_gem_usage(
@@ -785,7 +1286,14 @@ pub fn scan_scripts_for_gem_usage(
 ) -> HashMap<String, HashSet<String>> {
     let commands: Vec<_> = script_files
         .par_iter()
-        .map(|(path, bytes)| (path.clone(), script_commands(path, bytes)))
+        .filter_map(|(path, bytes)| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let kind = match script_kind(path, name)? {
+                ScriptKind::Sniff => sniff_kind(name, bytes)?,
+                kind => kind,
+            };
+            Some((path.clone(), script_facts(kind, path, bytes).commands))
+        })
         .collect();
     resolve_commands(gem_names, gem_index, &commands)
 }
@@ -902,6 +1410,188 @@ mod tests {
             &gems
         )
         .is_empty());
+    }
+
+    /// Each case is (file, content, gems that must be credited); `redis` and
+    /// `puma` are always declared and appear only as prose, data or arguments.
+    fn assert_credited(cases: &[(&str, &str, &[&str])]) {
+        for (file, content, expected) in cases {
+            let mut gems = vec!["redis", "puma"];
+            gems.extend(*expected);
+            let results = scan(&[(file, content)], &gems);
+            let mut credited: Vec<&str> = results.keys().map(String::as_str).collect();
+            credited.sort();
+            let mut expected = expected.to_vec();
+            expected.sort();
+            assert_eq!(credited, expected, "{file}: {content}");
+        }
+    }
+
+    #[test]
+    fn bundle_exec_counts_behind_wrappers() {
+        assert_credited(&[
+            (
+                "Makefile",
+                "lint:\n\tdocker compose run --rm web bundle exec rubocop redis\n\t-timeout 60 bundle exec rspec\n\t@-sudo -u deploy bundle exec brakeman\n",
+                &["rubocop", "rspec", "brakeman"],
+            ),
+            (
+                "bin/ci",
+                "ssh host \"cd app && bundle exec rake db:migrate\"\ndocker exec app bash -eo pipefail -c 'rspec'\nV=\"$(bundle exec rubocop -V)\"\n",
+                &["rake", "rspec", "rubocop"],
+            ),
+            (
+                "bin/prose",
+                "echo bundle exec puma\nlog \"Run bundle exec puma, or redis\"\ngit add bundle redis\necho it\\'s bin/puma\n",
+                &[],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn yaml_command_keys_at_any_depth() {
+        assert_credited(&[
+            (
+                ".circleci/config.yml",
+                "jobs:\n  lint:\n    steps:\n      - run:\n          name: Run bundle exec puma\n          command: bundle exec rubocop\n",
+                &["rubocop"],
+            ),
+            (
+                ".gitlab-ci.yml",
+                "lint:\n  before_script:\n  - rubocop\n  after_script: [brakeman, 'echo puma']\n  tags: [redis]\n",
+                &["rubocop", "brakeman"],
+            ),
+            ("azure-pipelines.yml", "steps:\n- bash: rspec\n", &["rspec"]),
+            (".travis.yml", "script: bundle exec rspec\n", &["rspec"]),
+            (
+                "lefthook.yml",
+                "pre-commit:\n  commands:\n    puma:\n      run: bundle exec rubocop {staged_files}\n",
+                &["rubocop"],
+            ),
+            (
+                "Taskfile.yml",
+                "tasks:\n  lint:\n    cmds:\n      - task: puma\n      - cmd: rubocop\n",
+                &["rubocop"],
+            ),
+            // One argument vector in Compose, one command per item elsewhere.
+            (
+                "compose.override.yaml",
+                "services:\n  w:\n    command: [bundle, exec, 'sidekiq', puma]\n",
+                &["sidekiq"],
+            ),
+            (
+                ".buildkite/pipeline.yml",
+                "steps:\n  - command:\n      - rubocop\n      - rspec\n",
+                &["rubocop", "rspec"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn invalid_yaml_is_read_line_by_line() {
+        // Repeated merge keys are accepted by GitLab but not by serde_yaml.
+        assert_credited(&[(
+            ".gitlab-ci.yml",
+            "lint:\n  <<: *a\n  <<: *b\n  script:\n    - bundle exec rubocop\n  run:\n    name: Run bundle exec puma\n    command: |\n      rspec\n    note: bundle exec puma\n",
+            &["rubocop", "rspec"],
+        )]);
+    }
+
+    #[test]
+    fn dockerfile_flags_case_and_heredocs() {
+        assert_credited(&[
+            (
+                "Dockerfile",
+                "from ruby\nrun --mount=type=cache,target=/x bundle exec bootsnap precompile\nONBUILD RUN rake assets:precompile\ncmd [\"sidekiq\"]\n",
+                &["bootsnap", "rake", "sidekiq"],
+            ),
+            (
+                "Dockerfile",
+                "RUN <<EOF\nset -e\nrake db:setup\nEOF\nCOPY <<-CONF /etc/x\nRUN puma\nCONF\nRUN cat <<'A' > /b\nredis\nA\nRUN rspec\n",
+                &["rake", "rspec"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn continued_arguments_and_heredoc_data_are_not_commands() {
+        assert_credited(&[
+            (
+                "bin/setup",
+                "sudo apt-get install -y \\\n  redis \\\n  puma\ncat <<EOF > note\nredis is required\nEOF\nbash <<-'EOF'\n\trspec\n\tEOF\nrake setup\n",
+                &["rspec", "rake"],
+            ),
+            (
+                ".github/workflows/ci.yml",
+                "steps:\n  - run: |\n      brew install \\\n        redis \\\n        puma\n      rubocop\n",
+                &["rubocop"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn ruby_and_groovy_shell_outs() {
+        assert_credited(&[
+            (
+                "Rakefile",
+                "sh 'bundle', 'exec', 'rubocop'\nsystem! \"rspec --profile\"\nsh <<~CMD\n  brakeman -q\nCMD\nOpen3.capture2e(env, \"bundle\", \"exec\", \"rake\")\ncmd = %w[bundle exec yard]\n",
+                &["rubocop", "rspec", "brakeman", "rake", "yard"],
+            ),
+            (
+                "Rakefile",
+                "desc 'Run bundle exec puma'\ntask(:x) { puts 'redis', 'puma' }\n",
+                &[],
+            ),
+            (
+                "Jenkinsfile",
+                "echo 'puma'\nsh \"\"\"\n  bundle exec rubocop\n\"\"\"\nsh(returnStatus: true, script: 'rspec')\n",
+                &["rubocop", "rspec"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn only_shell_and_ruby_scripts_are_read_for_commands() {
+        assert_credited(&[
+            (
+                "script/import.rb",
+                "redis = 5\npuma = redis\nsystem 'rake x'\n",
+                &["rake"],
+            ),
+            ("scripts/tool.py", "redis = connect()\n", &[]),
+            (
+                "script/tool",
+                "#!/usr/bin/env -S node --no-warnings\nredis\n",
+                &[],
+            ),
+            ("script/README.md", "puma must be restarted\n", &[]),
+            ("script/seed.sql", "redis\n", &[]),
+            ("bin/tool", "puma\n\0\n", &[]),
+            ("bin/ci", "#!/bin/bash -e\nrspec\n", &["rspec"]),
+            (
+                "script/deploy.production",
+                "#!/bin/sh\nrake deploy\n",
+                &["rake"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn data_files_in_script_directories_are_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool");
+        std::fs::write(&path, [b"\x7fELF\0".as_slice(), &[b'x'; 4096]].concat()).unwrap();
+        let read = |name: &str| read_script(&path, ScriptKind::Sniff, name).unwrap();
+        assert!(read("tool").is_none());
+
+        std::fs::write(&path, format!("rake{}\n", " ".repeat(4096))).unwrap();
+        assert!(read("dump.sql").is_none());
+        let (kind, content) = read("tool").unwrap();
+        assert_eq!((kind, content.len()), (ScriptKind::Shell, 4101));
+
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_len(MAX_SCRIPT_BYTES + 1).unwrap();
+        assert!(read("tool").is_none());
     }
 
     // ── is_script_file ──
@@ -1483,10 +2173,9 @@ mod tests {
     }
 
     #[test]
-    fn script_file_mise_and_tool_versions() {
+    fn script_file_mise() {
         assert!(is_script_file("mise.toml", "mise.toml"));
         assert!(is_script_file(".mise.toml", ".mise.toml"));
-        assert!(is_script_file(".tool-versions", ".tool-versions"));
     }
 
     // ── AhoCorasick word boundary: hyphen is part of the gem token (fix #3) ──

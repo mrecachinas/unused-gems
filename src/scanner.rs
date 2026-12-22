@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -3252,7 +3253,14 @@ pub fn scan_source_tree_with_path_gems(
                             .unwrap_or_default();
 
                         let is_source = is_scannable(&path_str, path);
-                        let is_script = crate::scripts::is_script_file(&rel_path_cow, &file_name);
+                        // Rule paths are written with `/` on every platform.
+                        let rule_path = if cfg!(windows) {
+                            Cow::Owned(rel_path_cow.replace('\\', "/"))
+                        } else {
+                            Cow::Borrowed(rel_path_cow.as_ref())
+                        };
+                        let script = crate::scripts::script_kind(&rule_path, &file_name);
+                        let is_script = script.is_some();
                         let owners = if (is_source || is_script) && !path_gems.is_empty() {
                             let parent = path.parent().unwrap_or(path);
                             let resolve = |path: &Path| match std::fs::canonicalize(path) {
@@ -3294,27 +3302,46 @@ pub fn scan_source_tree_with_path_gems(
                         ) && Path::new(rel_path_cow.as_ref()).parent()
                             == Some(Path::new("config"));
                         let mut shared_bytes = None;
-                        if is_script || is_config || (cfg!(not(unix)) && is_source && use_cache) {
-                            if let Some(content) = read_source(path) {
-                                if is_config {
-                                    configs.lock().unwrap().insert(
-                                        rel_path_cow.replace('\\', "/"),
-                                        String::from_utf8_lossy(&content).into_owned(),
-                                    );
-                                }
-                                if is_script {
-                                    let commands =
-                                        crate::scripts::script_commands(&rel_path_cow, &content);
-                                    if !commands.is_empty() {
+                        let mut options = Vec::new();
+                        if let Some(kind) = script {
+                            match crate::scripts::read_script(path, kind, &file_name) {
+                                Ok(Some((kind, content))) => {
+                                    let facts =
+                                        crate::scripts::script_facts(kind, &rel_path_cow, &content);
+                                    if !facts.commands.is_empty() {
                                         flush_buf
                                             .script_buf
-                                            .push((rel_path_cow.to_string(), commands));
+                                            .push((rel_path_cow.to_string(), facts.commands));
                                     }
+                                    for constant in facts.constants {
+                                        flush_buf
+                                            .local_modules
+                                            .entry(constant)
+                                            .or_default()
+                                            .insert(Arc::from(rel_path_cow.as_ref()));
+                                    }
+                                    options = facts.requires;
+                                    shared_bytes = Some(content);
                                 }
-                                shared_bytes = Some(content);
-                            } else {
-                                return ignore::WalkState::Continue;
+                                Ok(None) => {}
+                                Err(err) => {
+                                    eprintln!("Warning: cannot read {}: {err}", path.display());
+                                    return ignore::WalkState::Continue;
+                                }
                             }
+                        }
+                        if is_config || (cfg!(not(unix)) && is_source && use_cache) {
+                            let Some(content) = shared_bytes.take().or_else(|| read_source(path))
+                            else {
+                                return ignore::WalkState::Continue;
+                            };
+                            if is_config {
+                                configs.lock().unwrap().insert(
+                                    rule_path.to_string(),
+                                    String::from_utf8_lossy(&content).into_owned(),
+                                );
+                            }
+                            shared_bytes = Some(content);
                         }
                         if is_source {
                             let metadata = use_cache.then(|| entry.metadata().ok()).flatten();
@@ -3406,10 +3433,11 @@ pub fn scan_source_tree_with_path_gems(
                             if flush_buf.buf.len() >= 256 {
                                 shared.lock().unwrap().append(&mut flush_buf.buf);
                             }
-                        } else if is_script && !owners.is_empty() {
+                        } else if is_script && !(owners.is_empty() && options.is_empty()) {
                             flush_buf.buf.push(FileResult {
                                 rel_path: rel_path_cow.to_string(),
                                 owners,
+                                requires: options,
                                 ..FileResult::default()
                             });
                         }
