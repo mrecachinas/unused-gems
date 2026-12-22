@@ -172,6 +172,16 @@ fn push_unique_dir(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// Whether Ruby ships this exact gem version as a default gem. Those have a
+/// gemspec but nothing under `gems/`.
+pub fn is_default_gem(gem_paths: &[PathBuf], full_name: &str) -> bool {
+    gem_paths.iter().any(|base| {
+        base.join("specifications/default")
+            .join(format!("{full_name}.gemspec"))
+            .is_file()
+    })
+}
+
 /// The gem directory under a project's configured BUNDLE_PATH.
 pub fn bundled_gem_path(project_dir: &Path) -> Option<PathBuf> {
     let bundle_path = project_dir.join(configured_bundle_path(project_dir)?);

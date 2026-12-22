@@ -64,7 +64,7 @@ All modules live flat under `src/` and are function-based (no traits). They are 
 | `types.rs` | Shared types: `GemEntry`, `GemDeclaration`, `ScanResults`, `GemResult`, `Evidence` |
 | `gemfile.rs` | Gemfile / `gems.rb` / gemspec parsing via the ruby-prism AST |
 | `lockfile.rs` | `Gemfile.lock` / `gems.locked` parsing, locked versions, transitive dependency counts |
-| `platforms.rs` | Bundler platform tokens and current runtime platform resolution |
+| `platforms.rs` | Bundler platform tokens, current runtime platform resolution and RubyGems' platform matching |
 | `introspect.rs` | Locating installed gems, require paths, module names, namespace ownership, vendor/cache |
 | `known.rs` | Curated require paths and module names for gems that heuristics get wrong |
 | `scanner.rs` | Parallel directory walk and hand-rolled byte scanners for Ruby, ERB, Haml, Slim, YAML |
@@ -80,7 +80,7 @@ All modules live flat under `src/` and are function-based (no traits). They are 
 ```mermaid
 flowchart LR
     main --> gemfile & lockfile & platforms & introspect & scanner & matcher & ignore & output & diff
-    lockfile --> gemfile
+    lockfile --> gemfile & platforms
     introspect --> known & lockfile
     scanner --> cache & scripts & rails_config
     scripts --> introspect & lockfile
@@ -199,6 +199,7 @@ flowchart LR
 - An existing `Gemfile` wins over `gems.rb`, even if it is invalid.
 - Every analyzed Gemfile (including `eval_gemfile` targets) must be a readable regular file with valid Ruby syntax, otherwise the run exits `2`. `--allow-missing-gemfile` does not suppress this.
 - Lockfiles of Gemfiles that are not analyzed are ignored.
+- A platform-specific locked gem is found with RubyGems' own matching rules, so a `java` gem counts as installed on `universal-java-21` and a `universal-darwin` gem on `arm64-darwin-25`.
 - With repeated `--gemfile`, each manifest selects its own installed and cached artifacts from a shared directory listing. Their require paths, constants and executables contribute to one result per gem name. The source tree is scanned once.
 - The directory of each analyzed Gemfile is a project, like the scan root: its `.bundle/config`, `vendor/cache`, CI files and `bin/`, `script/` and `scripts/` are used, and its `tmp/`, `log/`, `vendor/` and similar directories are skipped. Scripts of nested apps whose Gemfile isn't analyzed don't count.
 

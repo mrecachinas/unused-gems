@@ -57,8 +57,12 @@ impl BundleIndex {
                 if gem.source.is_some() || installed.contains_key(&gem.name) {
                     vendor.remove(&gem.name);
                 }
-                if !installed.contains_key(&gem.name) && !lock.artifacts(&gem.name).is_empty()
-                    && !matches!(gem.source, Some(types::GemSource::Path(_))) {
+                let locked = lock.artifacts(&gem.name);
+                if !installed.contains_key(&gem.name) && !locked.is_empty()
+                    && !matches!(gem.source, Some(types::GemSource::Path(_)))
+                    && !locked.iter().any(|artifact| {
+                        introspect::is_default_gem(gem_paths, &artifact.full_name(&gem.name))
+                    }) {
                     eprintln!(
                         "Warning: locked artifact for gem '{}' is not installed; falling back to curated metadata, heuristics and vendor/cache",
                         gem.name

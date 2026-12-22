@@ -145,6 +145,78 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Option<String> {
     status.success().then_some(output)
 }
 
+/// Whether a gem built for the platform `gem` runs on `local`, like RubyGems'
+/// `Gem::Platform#===`: `java` gems run on `universal-java-21` and
+/// `universal-darwin` gems on `arm64-darwin-25`.
+pub fn gem_platform_matches(gem: &str, local: &str) -> bool {
+    let (gem_cpu, gem_os, gem_version) = parse_gem_platform(gem);
+    let (cpu, os, version) = parse_gem_platform(local);
+    if gem_os.starts_with("mingw")
+        && os.starts_with("mingw")
+        && (gem_cpu == Some("universal") || cpu == Some("universal"))
+    {
+        return true;
+    }
+    let is_any = |cpu: Option<&str>| cpu.is_none_or(|cpu| cpu == "universal");
+    let same_cpu = is_any(gem_cpu)
+        || is_any(cpu)
+        || gem_cpu == cpu
+        || (gem_cpu == Some("arm") && cpu.is_some_and(|cpu| cpu.starts_with("armv")));
+    let same_version = if os == "linux" {
+        // An unmarked platform means glibc, but a gem without a libc in its
+        // platform also runs on musl.
+        let runs_on_musl = || {
+            let abi = gem_version.unwrap_or_default();
+            ["musl", "musleabi", "musleabihf"]
+                .iter()
+                .any(|libc| version.is_some_and(|v| v.strip_prefix(libc) == Some(abi)))
+        };
+        linux_libc(gem_version) == linux_libc(version) || runs_on_musl()
+    } else {
+        gem_version.is_none() || version.is_none() || gem_version == version
+    };
+    same_cpu && gem_os == os && same_version
+}
+
+/// CPU, OS and version of a gem platform such as `x86_64-linux-musl`.
+fn parse_gem_platform(name: &str) -> (Option<&str>, &str, Option<&str>) {
+    let name = name.trim_end_matches('-');
+    let (cpu, os) = match name.split_once('-') {
+        Some((cpu, os)) => (Some(cpu), os),
+        None => (None, name),
+    };
+    let cpu = cpu.map(|cpu| match cpu.as_bytes() {
+        [b'i', b'0'..=b'9', b'8', b'6'] => "x86",
+        _ => cpu,
+    });
+    if os == "jruby" {
+        return (cpu, "java", None);
+    }
+    for family in [
+        "aix", "cygwin", "darwin", "freebsd", "java", "linux", "mingw32", "mingw", "mswin64",
+        "mswin32", "openbsd", "solaris",
+    ] {
+        if let Some(at) = os.find(family) {
+            let cpu = cpu.or((family == "mswin32").then_some("x86"));
+            let version = os[at + family.len()..].trim_start_matches(['-', '_']);
+            return (cpu, family, (!version.is_empty()).then_some(version));
+        }
+    }
+    (cpu, os, None)
+}
+
+/// The libc in a Linux platform version, or `None` for glibc: `gnueabihf`
+/// → `None`, `musleabihf` → `musl`.
+fn linux_libc(version: Option<&str>) -> Option<&str> {
+    let version = version?;
+    let version = version.strip_prefix("gnu").unwrap_or(version);
+    let version = version
+        .strip_suffix("eabihf")
+        .or_else(|| version.strip_suffix("eabi"))
+        .unwrap_or(version);
+    (!version.is_empty()).then_some(version)
+}
+
 pub fn derive_platform_tokens(engine: &str, ruby_platform: &str, version: &str) -> HashSet<String> {
     let mut tokens = HashSet::new();
     let windows = is_windows_platform(ruby_platform);
@@ -242,6 +314,33 @@ mod tests {
 
     fn set(tokens: &[&str]) -> HashSet<String> {
         tokens.iter().map(|token| (*token).to_string()).collect()
+    }
+
+    #[test]
+    fn gem_platforms_match_like_rubygems() {
+        for (gem, local, expected) in [
+            ("java", "universal-java-21", true),
+            ("universal-java-17", "universal-java-21", false),
+            ("universal-darwin", "arm64-darwin-25", true),
+            ("arm64-darwin", "arm64-darwin-25", true),
+            ("arm64-darwin-24", "arm64-darwin-25", false),
+            ("x86_64-darwin", "arm64-darwin-25", false),
+            ("x86-linux", "i686-linux", true),
+            ("x86_64-linux", "x86_64-linux-gnu", true),
+            ("x86_64-linux-gnu", "x86_64-linux", true),
+            ("x86_64-linux", "x86_64-linux-musl", true),
+            ("x86_64-linux-musl", "x86_64-linux", false),
+            ("arm-linux", "armv7l-linux-gnueabihf", true),
+            ("arm-linux-musleabihf", "arm-linux-gnueabihf", false),
+            ("x64-mingw32", "x64-mingw-ucrt", false),
+            ("universal-mingw32", "x64-mingw-ucrt", true),
+        ] {
+            assert_eq!(
+                gem_platform_matches(gem, local),
+                expected,
+                "{gem} on {local}"
+            );
+        }
     }
 
     #[test]
