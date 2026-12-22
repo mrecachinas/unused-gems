@@ -14,9 +14,6 @@ use crate::types::{FileResult, GemEntry, GemSource, RailsFact, ScanResults};
 // Use bytes-mode regex to avoid String::from_utf8_lossy allocations.
 static RUBOCOP_RE: Lazy<BytesRegex> =
     Lazy::new(|| BytesRegex::new(r"(?m)^\s*-\s*(rubocop[\w-]*)").unwrap());
-static YAML_REQUIRE_BLOCK_RE: Lazy<BytesRegex> =
-    Lazy::new(|| BytesRegex::new(r"(?:require|plugins):\s*\n((?:\s*-\s*.+\n)*)").unwrap());
-static YAML_ITEM_RE: Lazy<BytesRegex> = Lazy::new(|| BytesRegex::new(r"(?m)^\s*-\s*(.+)").unwrap());
 static INHERIT_GEM_RE: Lazy<BytesRegex> =
     Lazy::new(|| BytesRegex::new(r"inherit_gem:\s*\n((?:\s+\S+:\s*\n(?:\s+-.+\n)*)*)").unwrap());
 static INHERIT_GEM_KEY_RE: Lazy<BytesRegex> =
@@ -57,31 +54,25 @@ enum TemplateKind {
     Slim,
 }
 
-#[cfg(test)]
-const SCANNABLE_EXTENSIONS: &[&str] = &[
-    ".rb",
-    ".rake",
-    ".gemspec",
-    ".ru",
-    ".erb",
-    ".haml",
-    ".slim",
-    ".jbuilder",
-    ".builder",
-    ".rabl",
-    ".thor",
-    ".yml",
-    ".yaml",
-];
-
-const SCANNABLE_FILENAMES: &[&str] = &[
-    "Rakefile",
-    "Thorfile",
-    "Guardfile",
-    "Capfile",
-    "Vagrantfile",
-    "Berksfile",
-    "Procfile",
+/// Ruby files without a Ruby extension. `Procfile` is scanned like one so that
+/// constants in its commands count.
+const RUBY_FILENAMES: &[&[u8]] = &[
+    b"Rakefile",
+    b"Thorfile",
+    b"Guardfile",
+    b"Capfile",
+    b"Vagrantfile",
+    b"Berksfile",
+    b"Procfile",
+    b"Dangerfile",
+    b"Fastfile",
+    b"Appfile",
+    b"Podfile",
+    b"Appraisals",
+    b"Steepfile",
+    b".simplecov",
+    b".pryrc",
+    b".irbrc",
 ];
 
 const DEFAULT_SKIP_DIRS: &[&str] = &[
@@ -1244,6 +1235,7 @@ fn find_percent_literal_end(
 
 /// A heredoc opener parsed by `parse_heredoc`.
 struct Heredoc {
+    /// End of the opener, including a closing quote.
     delim_end: usize,
     body_start: usize,
     /// End of the terminator line's content (exclusive).
@@ -1293,20 +1285,25 @@ fn parse_heredoc(
     body_start: usize,
     cache: &mut LexCache,
 ) -> Option<Heredoc> {
+    // `list<<ITEM` and `find(x)<<ITEM` append to the preceding expression.
+    // Operators may precede a heredoc, as in the unfrozen `+<<~TEXT`.
     if abs > 0
-        && !matches!(
-            bytes[abs - 1],
-            b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'(' | b',' | b'[' | b'{' | b';'
-        )
+        && (is_word_char(bytes[abs - 1])
+            || matches!(
+                bytes[abs - 1],
+                b')' | b']' | b'}' | b'"' | b'\'' | b'`' | b'<' | b'?' | b'!'
+            ))
     {
         return None;
     }
+    // Ruby identifiers may contain any non-ASCII character.
+    let is_delim_char = |b: u8| is_word_char(b) || !b.is_ascii();
     let mut i = abs + 2;
     let indented = i < end && matches!(bytes[i], b'~' | b'-');
     if indented {
         i += 1;
     }
-    let quote = if i < end && matches!(bytes[i], b'\'' | b'"') {
+    let quote = if i < end && matches!(bytes[i], b'\'' | b'"' | b'`') {
         let quote = bytes[i];
         i += 1;
         Some(quote)
@@ -1314,21 +1311,21 @@ fn parse_heredoc(
         None
     };
     let delim_start = i;
-    while i < end && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+    while i < end
+        && match quote {
+            // Quoted delimiters may contain anything: `<<-'end;'`.
+            Some(quote) => bytes[i] != quote && bytes[i] != b'\n',
+            None => is_delim_char(bytes[i]),
+        }
+    {
         i += 1;
     }
-    if i == delim_start {
+    if i == delim_start || quote.is_some_and(|quote| bytes.get(i) != Some(&quote)) {
         return None;
     }
-    let delim_end = i;
-    if let Some(quote) = quote {
-        if bytes.get(i) != Some(&quote) {
-            return None;
-        }
-    }
-    let delim = &bytes[delim_start..delim_end];
-    let lines = cache.heredoc_lines.get_or_insert_with(|| {
-        let mut lines = HeredocLines::new();
+    let delim = &bytes[delim_start..i];
+    let delim_end = i + usize::from(quote.is_some());
+    let mut index_lines = |lines: &mut HeredocLines, wanted: &dyn Fn(&[u8]) -> bool| {
         let mut start = 0;
         for line in bytes.split(|&b| b == b'\n') {
             count_lexical_scan_step(&mut cache.steps);
@@ -1337,7 +1334,7 @@ fn parse_heredoc(
                 .iter()
                 .take_while(|&&b| matches!(b, b' ' | b'\t'))
                 .count()..];
-            if !word.is_empty() && word.iter().copied().all(is_word_char) {
+            if !word.is_empty() && wanted(word) {
                 let ends = lines.entry(word.to_vec()).or_default();
                 if text == word {
                     ends.plain.push(start + text.len());
@@ -1346,8 +1343,16 @@ fn parse_heredoc(
             }
             start += line.len() + 1;
         }
+    };
+    let lines = cache.heredoc_lines.get_or_insert_with(|| {
+        let mut lines = HeredocLines::new();
+        index_lines(&mut lines, &|word| word.iter().copied().all(is_delim_char));
         lines
     });
+    if !delim.iter().copied().all(is_delim_char) && !lines.contains_key(delim) {
+        lines.insert(delim.to_vec(), Terminators::default());
+        index_lines(lines, &|word| word == delim);
+    }
     let candidates = lines.get(delim)?;
     let ends = if indented {
         &candidates.any_indent
@@ -1435,7 +1440,8 @@ fn mask_ruby_range_cached(
                 set_mask(mask, i, eol, true);
                 i = eol;
             }
-            b'\'' | b'"' => {
+            b'`' if names_backtick_method(bytes, i) => i += 1,
+            b'\'' | b'"' | b'`' => {
                 let quote = bytes[i];
                 let content_start = i + 1;
                 let mut close = content_start;
@@ -1450,7 +1456,7 @@ fn mask_ruby_range_cached(
                     }
                     if bytes[close] == b'\\' {
                         close = (close + 2).min(end);
-                    } else if quote == b'"'
+                    } else if quote != b'\''
                         && close + 1 < end
                         && bytes[close] == b'#'
                         && bytes[close + 1] == b'{'
@@ -1479,7 +1485,7 @@ fn mask_ruby_range_cached(
                         .unwrap_or(stop)
                 };
                 set_mask(mask, content_start, literal_end, true);
-                if quote == b'"' {
+                if quote != b'\'' {
                     expose_interpolations(bytes, mask, content_start, literal_end, cache);
                 }
                 i = if found_close { close + 1 } else { literal_end };
@@ -1631,7 +1637,7 @@ fn mask_ruby_range_cached(
 /// Bytes handled by a `mask_ruby_range_cached` match arm (plus `\n`).
 static LEX_TOKEN_START: [bool; 256] = {
     let mut table = [false; 256];
-    let tokens = b"?$#'\"%/<\n";
+    let tokens = b"?$#'\"`%/<\n";
     let mut i = 0;
     while i < tokens.len() {
         table[tokens[i] as usize] = true;
@@ -1702,13 +1708,27 @@ fn is_special_global_char(b: u8) -> bool {
     )
 }
 
+/// Whether the backtick at `i` is the method name in `` def `(command) ``,
+/// `` :` `` or `` Kernel.` `` rather than the start of a command string.
+fn names_backtick_method(bytes: &[u8], i: usize) -> bool {
+    let before = &bytes[..i];
+    before.ends_with(b":")
+        || before.ends_with(b".")
+        || [&b"def "[..], b"alias ", b"undef "]
+            .iter()
+            .any(|keyword| before.ends_with(keyword))
+}
+
 /// Number of bytes to advance at a `?` (never 0). `?a`, `?'` and `?\n` are
-/// character literals; `empty?`, `c ?'a':'b'` and `x ?y:z` are method-name
-/// suffixes or ternaries, where the `?` alone is consumed so a following
-/// quote still opens a string.
+/// character literals; `empty?`, `c ?'a':'b'`, `f(x)?"":"b"` and `x ?y:z` are
+/// method-name suffixes or ternaries, where the `?` alone is consumed so a
+/// following quote still opens a string.
 fn char_literal_len(bytes: &[u8], mask: &[u8], start: usize, i: usize, end: usize) -> usize {
-    let after_word = i > start && mask[i - 1] == 0 && is_word_char(bytes[i - 1]);
-    if after_word {
+    let after_expression = i > start
+        && mask[i - 1] == 0
+        && (is_word_char(bytes[i - 1])
+            || matches!(bytes[i - 1], b')' | b']' | b'}' | b'"' | b'\'' | b'`'));
+    if after_expression {
         return 1;
     }
     if bytes[i + 1] == b'\\' {
@@ -2426,20 +2446,7 @@ fn scan_bundler_require_filtered(
         if parenthesized {
             start += 1;
         }
-        let mut end = start;
-        let mut depth = 0usize;
-        while end < bytes.len() {
-            if !is_skipped(mask, end) {
-                match bytes[end] {
-                    b'(' | b'[' | b'{' => depth += 1,
-                    b')' if depth == 0 => break,
-                    b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                    b'\n' | b';' if !parenthesized && depth == 0 => break,
-                    _ => {}
-                }
-            }
-            end += 1;
-        }
+        let end = bundler_require_args_end(bytes, mask, start, parenthesized);
         apply_bundler_require_args(
             &bytes[start..end],
             &mask[start..end],
@@ -2450,6 +2457,54 @@ fn scan_bundler_require_filtered(
         );
         pos = abs + 1;
     }
+}
+
+/// End of the `Bundler.require` arguments starting at `start`. Without
+/// parentheses they stop where the statement does: at a newline that doesn't
+/// follow a comma, an enclosing `}`, or a modifier (`if defined?(Bundler)`).
+fn bundler_require_args_end(bytes: &[u8], mask: &[u8], start: usize, parenthesized: bool) -> usize {
+    const KEYWORDS: &[&[u8]] = &[
+        b"if", b"unless", b"while", b"until", b"rescue", b"and", b"or", b"end",
+    ];
+    // `Bundler.require.each { … }`, `Bundler.require || exit`: no arguments.
+    if !parenthesized && matches!(bytes.get(start), Some(b'.' | b'&' | b'|' | b'?')) {
+        return start;
+    }
+    let mut depth = 0usize;
+    let mut last = 0u8;
+    let mut end = start;
+    while end < bytes.len() {
+        if is_skipped(mask, end) {
+            end += 1;
+            continue;
+        }
+        let b = bytes[end];
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => break,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if parenthesized || depth > 0 => {}
+            b';' => break,
+            b'\n' if !matches!(last, b',' | b'\\') => break,
+            b'a'..=b'z'
+                if (end == start || bytes[end - 1].is_ascii_whitespace())
+                    && KEYWORDS.iter().any(|keyword| {
+                        bytes[end..].starts_with(keyword)
+                            && bytes
+                                .get(end + keyword.len())
+                                .is_none_or(|&next| !is_word_char(next) && next != b':')
+                    }) =>
+            {
+                break
+            }
+            _ => {}
+        }
+        if !b.is_ascii_whitespace() {
+            last = b;
+        }
+        end += 1;
+    }
+    end
 }
 
 /// Interpret the bounded arguments of `Bundler.require`.
@@ -3252,7 +3307,7 @@ pub fn scan_source_tree_with_path_gems(
                             .map(|n| n.to_string_lossy())
                             .unwrap_or_default();
 
-                        let is_source = is_scannable(&path_str, path);
+                        let is_source = is_scannable(path);
                         // Rule paths are written with `/` on every platform.
                         let rule_path = if cfg!(windows) {
                             Cow::Owned(rel_path_cow.replace('\\', "/"))
@@ -3530,80 +3585,57 @@ pub fn default_skip_dirs() -> Vec<&'static str> {
     DEFAULT_SKIP_DIRS.to_vec()
 }
 
-fn is_scannable(_path: &str, full_path: &Path) -> bool {
-    // Fast extension check using byte-level comparison (no allocations)
-    if let Some(ext) = full_path.extension() {
-        let ext_bytes = ext.as_encoded_bytes();
-        let matches = match ext_bytes.len() {
-            2 => {
-                let lower: [u8; 2] = [ext_bytes[0] | 0x20, ext_bytes[1] | 0x20];
-                matches!(&lower, b"rb" | b"ru")
-            }
-            3 => {
-                let lower: [u8; 3] = [
-                    ext_bytes[0] | 0x20,
-                    ext_bytes[1] | 0x20,
-                    ext_bytes[2] | 0x20,
-                ];
-                matches!(&lower, b"erb" | b"yml")
-            }
-            4 => {
-                let lower: [u8; 4] = [
-                    ext_bytes[0] | 0x20,
-                    ext_bytes[1] | 0x20,
-                    ext_bytes[2] | 0x20,
-                    ext_bytes[3] | 0x20,
-                ];
-                matches!(
-                    &lower,
-                    b"rake" | b"haml" | b"slim" | b"rabl" | b"thor" | b"yaml"
-                )
-            }
-            7 => {
-                // Fix #11: stack array instead of heap Vec for the lowercased
-                // 7-byte extension comparison.
-                let mut lower = [0u8; 7];
-                for (i, b) in ext_bytes.iter().enumerate() {
-                    lower[i] = b | 0x20;
-                }
-                &lower == b"gemspec" || &lower == b"builder"
-            }
-            8 => {
-                // Fix #11: stack array instead of heap Vec.
-                let mut lower = [0u8; 8];
-                for (i, b) in ext_bytes.iter().enumerate() {
-                    lower[i] = b | 0x20;
-                }
-                &lower == b"jbuilder"
-            }
-            _ => false,
-        };
-        if matches {
-            return true;
-        }
-    }
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SourceKind {
+    Ruby,
+    Yaml,
+    Template(TemplateKind),
+}
 
-    if let Some(name) = full_path.file_name() {
-        let name_bytes = name.as_encoded_bytes();
-        if SCANNABLE_FILENAMES
-            .iter()
-            .any(|f| f.as_bytes() == name_bytes)
-        {
-            return true;
-        }
-        // Extensionless files with Ruby shebang. The walker only passes regular
-        // files, so no extra stat is needed; names that are never executable
-        // Ruby scripts are rejected before opening the file.
-        if full_path.extension().is_none() && may_be_ruby_script_name(name_bytes) {
-            use std::io::Read;
-            let mut buf = [0u8; 64];
-            match std::fs::File::open(full_path).and_then(|mut file| file.read(&mut buf)) {
-                Ok(n) => return has_ruby_shebang(&buf[..n]),
-                Err(err) => eprintln!("Warning: cannot read {}: {err}", full_path.display()),
+/// Classify a source file by its name alone.
+fn source_kind(path: &Path) -> Option<SourceKind> {
+    if let Some(ext) = path.extension() {
+        let ext = ext.as_encoded_bytes();
+        // Runs for every file in the tree, so lowercase without allocating.
+        let mut buf = [0u8; 8];
+        if let Some(lower) = buf.get_mut(..ext.len()) {
+            lower.copy_from_slice(ext);
+            lower.make_ascii_lowercase();
+            match &*lower {
+                b"rb" | b"ru" | b"rake" | b"gemspec" | b"podspec" | b"thor" => {
+                    return Some(SourceKind::Ruby)
+                }
+                // Templates that are plain Ruby.
+                b"jbuilder" | b"builder" | b"rabl" | b"jb" | b"arb" | b"ruby" | b"prawn"
+                | b"axlsx" => return Some(SourceKind::Ruby),
+                b"yml" | b"yaml" => return Some(SourceKind::Yaml),
+                b"erb" => return Some(SourceKind::Template(TemplateKind::Erb)),
+                b"haml" => return Some(SourceKind::Template(TemplateKind::Haml)),
+                b"slim" => return Some(SourceKind::Template(TemplateKind::Slim)),
+                _ => {}
             }
         }
     }
+    let name = path.file_name()?.as_encoded_bytes();
+    RUBY_FILENAMES.contains(&name).then_some(SourceKind::Ruby)
+}
 
+fn is_scannable(path: &Path) -> bool {
+    if source_kind(path).is_some() {
+        return true;
+    }
+    // Extensionless files with a Ruby shebang. The walker only passes regular
+    // files, so no extra stat is needed; names that are never executable
+    // Ruby scripts are rejected before opening the file.
+    let name = path.file_name().map(|name| name.as_encoded_bytes());
+    if path.extension().is_none() && name.is_some_and(may_be_ruby_script_name) {
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        match std::fs::File::open(path).and_then(|mut file| file.read(&mut buf)) {
+            Ok(n) => return has_ruby_shebang(&buf[..n]),
+            Err(err) => eprintln!("Warning: cannot read {}: {err}", path.display()),
+        }
+    }
     false
 }
 
@@ -3620,11 +3652,6 @@ const NON_SCRIPT_FILENAMES: &[&str] = &[
     "Makefile",
     "Dockerfile",
     "Brewfile",
-    "Podfile",
-    "Fastfile",
-    "Appfile",
-    "Dangerfile",
-    "Steepfile",
     "Containerfile",
     "Justfile",
 ];
@@ -3707,7 +3734,15 @@ fn scan_file_bytes_with(
     let rel_path_arc: Arc<str> = Arc::from(rel_path.as_str());
 
     let full_path = Path::new(path);
-    let (is_ruby, is_yaml, template_kind) = classify_file(full_path, bytes);
+    let kind = source_kind(full_path).or_else(|| {
+        (full_path.extension().is_none() && has_ruby_shebang(bytes)).then_some(SourceKind::Ruby)
+    });
+    let is_ruby = kind == Some(SourceKind::Ruby);
+    let is_yaml = kind == Some(SourceKind::Yaml);
+    let template_kind = match kind {
+        Some(SourceKind::Template(kind)) => kind,
+        _ => TemplateKind::None,
+    };
     let is_slim = template_kind == TemplateKind::Slim;
     let is_haml = template_kind == TemplateKind::Haml;
 
@@ -3830,17 +3865,7 @@ fn scan_file_bytes_with(
                 }
             }
         }
-        for cap in YAML_REQUIRE_BLOCK_RE.captures_iter(bytes) {
-            if let Some(block) = cap.get(1) {
-                for item_cap in YAML_ITEM_RE.captures_iter(block.as_bytes()) {
-                    if let Some(item) = item_cap.get(1) {
-                        if let Ok(s) = std::str::from_utf8(item.as_bytes()) {
-                            requires.push(s.trim().to_string());
-                        }
-                    }
-                }
-            }
-        }
+        yaml_plugin_lists(&String::from_utf8_lossy(bytes), &mut requires);
         for cap in INHERIT_GEM_RE.captures_iter(bytes) {
             if let Some(block) = cap.get(1) {
                 for key_cap in INHERIT_GEM_KEY_RE.captures_iter(block.as_bytes()) {
@@ -3919,35 +3944,70 @@ fn rubocop_config_gems(bytes: &[u8], gems: &mut Vec<String>) {
     }
 }
 
-/// Line-based reader for RuboCop configs that are not valid YAML.
-fn rubocop_config_gems_fallback(bytes: &[u8], gems: &mut Vec<String>) {
-    fn strip_comment(value: &str) -> &str {
-        let value = value.trim();
-        if value.starts_with('#') {
-            return "";
+fn yaml_strip_comment(value: &str) -> &str {
+    let value = value.trim();
+    if value.starts_with('#') {
+        return "";
+    }
+    value.split(" #").next().unwrap_or("").trim()
+}
+
+fn yaml_unquote(value: &str) -> &str {
+    value.trim().trim_matches(|c| c == '\'' || c == '"').trim()
+}
+
+fn push_yaml_flow(value: &str, keys_only: bool, gems: &mut Vec<String>) {
+    let inner = value
+        .trim_start_matches(['[', '{'])
+        .trim_end_matches([']', '}']);
+    for item in inner.split(',') {
+        let item = if keys_only || item.contains(": ") || item.trim_end().ends_with(':') {
+            item.split(':').next().unwrap_or("")
+        } else {
+            item
+        };
+        let item = yaml_unquote(item);
+        if !item.is_empty() {
+            gems.push(item.to_string());
         }
-        value.split(" #").next().unwrap_or("").trim()
     }
-    fn unquote(value: &str) -> &str {
-        value.trim().trim_matches(|c| c == '\'' || c == '"').trim()
-    }
-    fn push_flow(value: &str, keys_only: bool, gems: &mut Vec<String>) {
-        let inner = value
-            .trim_start_matches(['[', '{'])
-            .trim_end_matches([']', '}']);
-        for item in inner.split(',') {
-            let item = if keys_only || item.contains(": ") || item.trim_end().ends_with(':') {
-                item.split(':').next().unwrap_or("")
-            } else {
-                item
-            };
-            let item = unquote(item);
-            if !item.is_empty() {
-                gems.push(item.to_string());
+}
+
+/// Entries of the `require:` and `plugins:` lists in any YAML file, such as
+/// Jekyll's `_config.yml`, at any depth and in block or flow style.
+fn yaml_plugin_lists(text: &str, entries: &mut Vec<String>) {
+    let mut list_column = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let column = line.len() - line.trim_start().len();
+        if let Some(item) = trimmed.strip_prefix('-') {
+            if list_column.is_some_and(|key| column >= key) {
+                let item = yaml_unquote(yaml_strip_comment(item));
+                if !item.is_empty() && !item.contains(": ") {
+                    entries.push(item.to_string());
+                }
+                continue;
             }
         }
+        list_column = None;
+        let key_line = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        let value = ["require", "plugins"]
+            .iter()
+            .find_map(|key| key_line.strip_prefix(key)?.strip_prefix(':'))
+            .map(yaml_strip_comment);
+        match value {
+            Some("") => list_column = Some(column),
+            Some(list) if list.starts_with('[') => push_yaml_flow(list, false, entries),
+            _ => {}
+        }
     }
+}
 
+/// Line-based reader for RuboCop configs that are not valid YAML.
+fn rubocop_config_gems_fallback(bytes: &[u8], gems: &mut Vec<String>) {
     let text = String::from_utf8_lossy(bytes);
     let mut section: Option<&str> = None;
     let mut child_indent: Option<usize> = None;
@@ -3969,13 +4029,13 @@ fn rubocop_config_gems_fallback(bytes: &[u8], gems: &mut Vec<String>) {
             let Some(key) = section else {
                 continue;
             };
-            let value = strip_comment(&trimmed[key.len() + 1..]);
+            let value = yaml_strip_comment(&trimmed[key.len() + 1..]);
             if value.starts_with('[') || value.starts_with('{') {
-                push_flow(value, key == "inherit_gem", gems);
+                push_yaml_flow(value, key == "inherit_gem", gems);
                 section = None;
             } else if !value.is_empty() {
                 if key != "inherit_gem" {
-                    gems.push(unquote(value).to_string());
+                    gems.push(yaml_unquote(value).to_string());
                 }
                 section = None;
             }
@@ -3991,7 +4051,7 @@ fn rubocop_config_gems_fallback(bytes: &[u8], gems: &mut Vec<String>) {
         let entry = if key == "inherit_gem" {
             trimmed.split(':').next().unwrap_or("")
         } else if let Some(item) = trimmed.strip_prefix('-') {
-            let item = strip_comment(item);
+            let item = yaml_strip_comment(item);
             if item.ends_with(':') || item.contains(": ") {
                 item.split(':').next().unwrap_or("")
             } else {
@@ -4000,7 +4060,7 @@ fn rubocop_config_gems_fallback(bytes: &[u8], gems: &mut Vec<String>) {
         } else {
             continue;
         };
-        let entry = unquote(entry);
+        let entry = yaml_unquote(entry);
         if !entry.is_empty() {
             gems.push(entry.to_string());
         }
@@ -4012,81 +4072,6 @@ fn rubocop_config_gems_fallback(bytes: &[u8], gems: &mut Vec<String>) {
             }
         }
     }
-}
-
-/// Classify Ruby, YAML, and template dialects using the path and already-read bytes.
-fn classify_file(full_path: &Path, bytes: &[u8]) -> (bool, bool, TemplateKind) {
-    if let Some(ext) = full_path.extension() {
-        let ext_bytes = ext.as_encoded_bytes();
-        match ext_bytes.len() {
-            2 => {
-                let l = [ext_bytes[0] | 0x20, ext_bytes[1] | 0x20];
-                let is_ruby = matches!(&l, b"rb" | b"ru");
-                return (is_ruby, false, TemplateKind::None);
-            }
-            3 => {
-                let l = [
-                    ext_bytes[0] | 0x20,
-                    ext_bytes[1] | 0x20,
-                    ext_bytes[2] | 0x20,
-                ];
-                let is_yaml = &l == b"yml";
-                let template = if &l == b"erb" {
-                    TemplateKind::Erb
-                } else {
-                    TemplateKind::None
-                };
-                return (false, is_yaml, template);
-            }
-            4 => {
-                let l = [
-                    ext_bytes[0] | 0x20,
-                    ext_bytes[1] | 0x20,
-                    ext_bytes[2] | 0x20,
-                    ext_bytes[3] | 0x20,
-                ];
-                let is_yaml = &l == b"yaml";
-                let is_ruby = matches!(&l, b"rake" | b"rabl" | b"thor");
-                let template = if &l == b"slim" {
-                    TemplateKind::Slim
-                } else if &l == b"haml" {
-                    TemplateKind::Haml
-                } else {
-                    TemplateKind::None
-                };
-                return (is_ruby, is_yaml, template);
-            }
-            7 => {
-                // gemspec | builder
-                let mut l = [0u8; 7];
-                for (i, b) in ext_bytes.iter().enumerate() {
-                    l[i] = b | 0x20;
-                }
-                let is_ruby = &l == b"gemspec" || &l == b"builder";
-                return (is_ruby, false, TemplateKind::None);
-            }
-            8 => {
-                // jbuilder
-                let mut l = [0u8; 8];
-                for (i, b) in ext_bytes.iter().enumerate() {
-                    l[i] = b | 0x20;
-                }
-                let is_ruby = &l == b"jbuilder";
-                return (is_ruby, false, TemplateKind::None);
-            }
-            _ => {}
-        }
-    }
-
-    let name_bytes = full_path
-        .file_name()
-        .map(|n| n.as_encoded_bytes())
-        .unwrap_or(b"");
-    let is_ruby = SCANNABLE_FILENAMES
-        .iter()
-        .any(|f| f.as_bytes() == name_bytes)
-        || (full_path.extension().is_none() && has_ruby_shebang(bytes));
-    (is_ruby, false, TemplateKind::None)
 }
 
 #[cfg(test)]
@@ -4669,6 +4654,38 @@ require 'real_regex'
     }
 
     #[test]
+    fn unbalanced_quotes_in_literals_do_not_hide_later_code() {
+        for literal in [
+            // Heredocs after an operator, and delimiters that aren't plain words.
+            "x = +<<~TEXT\n  don't require 'hidden'\nTEXT",
+            "x = a &&<<~TEXT\n  don't require 'hidden'\nTEXT",
+            "x = <<-'end;'\n  don't require 'hidden'\n  end;",
+            "x = <<~\"END OF TEXT\"\n  don't require 'hidden'\nEND OF TEXT",
+            "x = <<~`SH`\n  echo don't require 'hidden'\nSH",
+            "x = <<~\u{c9}T\u{c9}\n  don't require 'hidden'\n\u{c9}T\u{c9}",
+            // The quote closing `<<'A'` must not open a string.
+            "f(<<'A', Alpha::Beta)\nit's\nA",
+            // `?` after an expression is a ternary, not a character literal.
+            "q = v.include?('\"')?\"'\":'\"'",
+            "q = list[0]?'':\"b\"",
+            // Commands are strings; `` ` `` can also be a method name.
+            "x = `echo it's require 'hidden'`",
+            "def `(command) = super; alias ` exec; x(:`)",
+        ] {
+            let input = format!("{literal}\nrequire 'after'\n");
+            let mask = build_skip_mask(input.as_bytes(), true, LineCommentKind::Hash);
+            let mut requires = Vec::new();
+            scan_requires_filtered(input.as_bytes(), &mask, &mut requires);
+            assert_eq!(requires, ["after"], "{literal}");
+        }
+        let input = b"f(<<'A', Alpha::Beta)\nx\nA\n";
+        let mask = build_skip_mask(input, true, LineCommentKind::Hash);
+        let mut names = FileModuleSet::default();
+        collect_module_names(input, &mask, &mut names);
+        assert!(names.contains(b"Alpha::Beta".as_slice()));
+    }
+
+    #[test]
     fn quoted_heredoc_does_not_expose_interpolation() {
         let input = b"doc = <<'A'\n#{require 'fake'; HiddenInterpolation}\nA\nrequire 'real'\n";
         let mask = build_skip_mask(input, true, LineCommentKind::Hash);
@@ -4763,35 +4780,6 @@ require 'real_regex'
             modules.contains_key("MyNewModule"),
             "module outside comment should be found"
         );
-    }
-
-    // ── is_scannable ──
-
-    #[test]
-    fn scannable_ruby_extensions() {
-        for ext in &[
-            ".rb", ".rake", ".gemspec", ".ru", ".erb", ".haml", ".slim", ".yml", ".yaml",
-        ] {
-            let path = format!("/tmp/test{}", ext);
-            let _p = Path::new(&path);
-            // Create a temp file to test
-            assert!(
-                SCANNABLE_EXTENSIONS.contains(ext),
-                "{} should be scannable",
-                ext
-            );
-        }
-    }
-
-    #[test]
-    fn scannable_special_filenames() {
-        for name in &["Rakefile", "Guardfile", "Capfile", "Procfile"] {
-            assert!(
-                SCANNABLE_FILENAMES.contains(name),
-                "{} should be scannable",
-                name
-            );
-        }
     }
 
     // ── build_block_comment_ranges ──
@@ -4982,6 +4970,23 @@ require 'real_regex'
     }
 
     #[test]
+    fn plugin_lists_in_any_yaml_file() {
+        let text = "title: x # plugins:\nplugins: # feeds\n- \"jekyll-feed\" # rss\n# note\n\n- 'jekyll-seo-tag'\n- name: ignored\ntags:\n- ignored\nlinters:\n  Rubocop:\n    require: [rubocop-rails, \"rubocop-rspec\"] # both\nplugins_dir: ignored\nplugins:\r\n  - last";
+        let mut entries = Vec::new();
+        yaml_plugin_lists(text, &mut entries);
+        assert_eq!(
+            entries,
+            [
+                "jekyll-feed",
+                "jekyll-seo-tag",
+                "rubocop-rails",
+                "rubocop-rspec",
+                "last"
+            ]
+        );
+    }
+
+    #[test]
     fn rubocop_config_invalid_yaml_uses_fallback() {
         let config = b"<% if ENV['CI'] %>\ninherit_gem: { rubocop-rails-omakase: rubocop.yml }\n<% end %>\nplugins: [standard-performance, 'standard-rails']\nrequire:\n  - \"rubocop-rspec\" # comment\n  - rubocop-rake:\n      x: 1\nAllCops:\n  - rubocop-minitest\n";
         assert!(serde_yaml::from_slice::<serde_yaml::Value>(config).is_err());
@@ -5128,6 +5133,14 @@ require 'real_regex'
             (b"Bundler.require(\n :default,\n *Rails.groups(\n :assets => %w(development test)\n )\n); foo(:test)\n", &["__rails_group_condition__:assets:development,test", "default"], true),
             (b"Bundler.require(\n # no arguments\n); foo(:test)\n", &["default"], false),
             (b"Bundler.require(:default); Bundler.require(\"assets\")\n", &["default", "assets"], false),
+            // Without parentheses the arguments end with the statement.
+            (b"Bundler.require if defined?(Bundler)\n", &["default"], false),
+            (b"Bundler.require :assets unless ENV['X']\n", &["assets"], false),
+            (b"Dir.chdir(root) { Bundler.require }\n", &["default"], false),
+            (b"Bundler.require.each { |dep| foo(:test) }\n", &["default"], false),
+            (b"begin Bundler.require end\n", &["default"], false),
+            (b"Bundler.require :default,\n                :assets\nfoo :test\n", &["default", "assets"], false),
+            (b"Bundler.require :default, ENV['A'] || :b\n", &["default"], false),
         ];
         for &(input, expected, expected_all) in cases {
             let mask = build_skip_mask(input, true, LineCommentKind::Hash);
@@ -5257,7 +5270,7 @@ require 'real_regex'
         let dir = tempfile::tempdir().unwrap();
         let rb = dir.path().join("test.rb");
         std::fs::write(&rb, "x = 1\n").unwrap();
-        assert!(is_scannable(rb.to_str().unwrap(), &rb));
+        assert!(is_scannable(&rb));
     }
 
     #[test]
@@ -5265,7 +5278,7 @@ require 'real_regex'
         let dir = tempfile::tempdir().unwrap();
         let yml = dir.path().join("test.yml");
         std::fs::write(&yml, "key: val\n").unwrap();
-        assert!(is_scannable(yml.to_str().unwrap(), &yml));
+        assert!(is_scannable(&yml));
     }
 
     #[test]
@@ -5273,7 +5286,7 @@ require 'real_regex'
         let dir = tempfile::tempdir().unwrap();
         let rf = dir.path().join("Rakefile");
         std::fs::write(&rf, "task :default\n").unwrap();
-        assert!(is_scannable(rf.to_str().unwrap(), &rf));
+        assert!(is_scannable(&rf));
     }
 
     #[test]
@@ -5281,7 +5294,7 @@ require 'real_regex'
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("my_script");
         std::fs::write(&script, "#!/usr/bin/env ruby\nputs 'hello'\n").unwrap();
-        assert!(is_scannable(script.to_str().unwrap(), &script));
+        assert!(is_scannable(&script));
     }
 
     #[test]
@@ -5289,7 +5302,7 @@ require 'real_regex'
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("my_script");
         std::fs::write(&script, "#!/bin/bash\necho hello\n").unwrap();
-        assert!(!is_scannable(script.to_str().unwrap(), &script));
+        assert!(!is_scannable(&script));
     }
 
     #[test]
@@ -5298,11 +5311,11 @@ require 'real_regex'
         for name in [".keep", ".gitkeep", "LICENSE", "README", "Makefile"] {
             let path = dir.path().join(name);
             std::fs::write(&path, "#!/usr/bin/env ruby\nrequire 'x'\n").unwrap();
-            assert!(!is_scannable(path.to_str().unwrap(), &path), "{name}");
+            assert!(!is_scannable(&path), "{name}");
         }
         let script = dir.path().join("setup");
         std::fs::write(&script, "#!/usr/bin/env ruby\nrequire 'x'\n").unwrap();
-        assert!(is_scannable(script.to_str().unwrap(), &script));
+        assert!(is_scannable(&script));
         assert!(may_be_ruby_script_name(b"console"));
         assert!(!may_be_ruby_script_name(b".keep"));
         assert!(!may_be_ruby_script_name(b"CHANGELOG"));
@@ -5313,7 +5326,7 @@ require 'real_regex'
         let dir = tempfile::tempdir().unwrap();
         let txt = dir.path().join("test.txt");
         std::fs::write(&txt, "hello\n").unwrap();
-        assert!(!is_scannable(txt.to_str().unwrap(), &txt));
+        assert!(!is_scannable(&txt));
     }
 
     // ── scan_source_tree integration ──
@@ -6110,26 +6123,22 @@ text = "#{config.active_storage.service = :interpolation}"
         let dir = tempfile::tempdir().unwrap();
 
         for ext in &[
-            "rb", "ru", "erb", "yml", "rake", "haml", "slim", "rabl", "thor", "yaml", "gemspec",
-            "builder", "jbuilder",
+            "rb", "RB", "ru", "erb", "yml", "rake", "haml", "slim", "rabl", "thor", "yaml",
+            "gemspec", "podspec", "builder", "jbuilder", "jb", "arb", "ruby", "prawn", "axlsx",
         ] {
             let p = dir.path().join(format!("test.{}", ext));
             std::fs::write(&p, "# content").unwrap();
-            assert!(
-                is_scannable(p.to_str().unwrap(), &p),
-                "Expected .{} to be scannable",
-                ext
-            );
+            assert!(is_scannable(&p), "Expected .{} to be scannable", ext);
         }
 
         // Non-scannable extensions
         let p = dir.path().join("test.txt");
         std::fs::write(&p, "# content").unwrap();
-        assert!(!is_scannable(p.to_str().unwrap(), &p));
+        assert!(!is_scannable(&p));
 
         let p = dir.path().join("test.js");
         std::fs::write(&p, "// content").unwrap();
-        assert!(!is_scannable(p.to_str().unwrap(), &p));
+        assert!(!is_scannable(&p));
     }
 
     #[test]
@@ -6143,14 +6152,15 @@ text = "#{config.active_storage.service = :interpolation}"
             "Vagrantfile",
             "Berksfile",
             "Procfile",
+            "Dangerfile",
+            "Fastfile",
+            "Podfile",
+            ".simplecov",
+            ".pryrc",
         ] {
             let p = dir.path().join(name);
             std::fs::write(&p, "# content").unwrap();
-            assert!(
-                is_scannable(p.to_str().unwrap(), &p),
-                "Expected {} to be scannable",
-                name
-            );
+            assert!(is_scannable(&p), "Expected {} to be scannable", name);
         }
     }
 
@@ -6159,7 +6169,7 @@ text = "#{config.active_storage.service = :interpolation}"
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("my_script");
         std::fs::write(&p, "#!/usr/bin/env ruby\nputs 'hello'\n").unwrap();
-        assert!(is_scannable(p.to_str().unwrap(), &p));
+        assert!(is_scannable(&p));
     }
 
     #[test]
@@ -6167,7 +6177,7 @@ text = "#{config.active_storage.service = :interpolation}"
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("my_script");
         std::fs::write(&p, "#!/usr/bin/env python\nprint('hello')\n").unwrap();
-        assert!(!is_scannable(p.to_str().unwrap(), &p));
+        assert!(!is_scannable(&p));
     }
 
     #[test]
@@ -6175,7 +6185,7 @@ text = "#{config.active_storage.service = :interpolation}"
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("short_script");
         std::fs::write(&p, "#!/usr/bin/ruby").unwrap();
-        assert!(is_scannable(p.to_str().unwrap(), &p));
+        assert!(is_scannable(&p));
     }
 
     // ── scan_file for various extensions ──
