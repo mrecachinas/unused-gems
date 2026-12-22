@@ -10,6 +10,35 @@ fn unused_gems(project: &Path) -> Command {
     command
 }
 
+fn write_files(project: &Path, files: &[(&str, &str)]) {
+    for (path, content) in files {
+        let path = project.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+#[test]
+fn extremely_nested_code_does_not_overflow_the_stack() {
+    let nested = |open: &str, close: &str| {
+        let depth = 2_500;
+        format!("{}1{}\n", open.repeat(depth), close.repeat(depth))
+    };
+    let setting = format!("config.cache_store = {}", nested("[", "]"));
+    let heredoc_candidate = format!("list <<Item\nItem\nx = {}", nested("(", ")"));
+    let project = tempfile::tempdir().unwrap();
+    write_files(
+        project.path(),
+        &[
+            ("Gemfile", "gem 'widget'\n"),
+            ("config/application.rb", &setting),
+            ("app.rb", &heredoc_candidate),
+        ],
+    );
+    let output = unused_gems(project.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
 #[test]
 fn closed_pipe_ends_the_report_quietly() {
     let project = tempfile::tempdir().unwrap();

@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-const CACHE_VERSION: u32 = 14; // Re-scan after heredoc, backtick and Bundler.require fixes.
+const CACHE_VERSION: u32 = 16; // Browser specs, Puma plugins and `config.x.y += …`.
 const CACHE_FILE: &str = ".unused_gems_cache";
 
 #[derive(Serialize, Deserialize)]
@@ -22,7 +22,6 @@ pub(crate) struct CacheEntry {
     pub(crate) modules: Vec<String>,
     pub(crate) bundler_groups: Vec<String>,
     pub(crate) bundler_require_all: bool,
-    pub(crate) storage_services: Vec<String>,
     pub(crate) rails: Vec<crate::types::RailsFact>,
 }
 
@@ -39,7 +38,6 @@ pub struct CacheUpdate {
     pub modules: Vec<String>,
     pub bundler_groups: Vec<String>,
     pub bundler_require_all: bool,
-    pub storage_services: Vec<String>,
     pub rails: Vec<crate::types::RailsFact>,
 }
 
@@ -153,7 +151,6 @@ impl FileCache {
                 modules: update.modules,
                 bundler_groups: update.bundler_groups,
                 bundler_require_all: update.bundler_require_all,
-                storage_services: update.storage_services,
                 rails: update.rails,
             },
         );
@@ -262,6 +259,7 @@ pub(crate) fn content_fingerprint(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::RailsFact;
     use std::time::{Duration, SystemTime};
 
     fn update(rel_path: &str, mtime: SystemTime, size: u64) -> CacheUpdate {
@@ -275,7 +273,6 @@ mod tests {
             modules: Vec::new(),
             bundler_groups: Vec::new(),
             bundler_require_all: false,
-            storage_services: Vec::new(),
             rails: Vec::new(),
         }
     }
@@ -299,7 +296,7 @@ mod tests {
             requires: vec!["foo".to_string()],
             modules: vec!["Foo".to_string()],
             bundler_groups: vec!["default".to_string()],
-            storage_services: vec!["amazon".to_string()],
+            rails: vec![RailsFact::StorageService("amazon".to_string())],
             ..update("app/foo.rb", mtime, 42)
         });
 
@@ -310,7 +307,10 @@ mod tests {
         assert_eq!(entry.modules, vec!["Foo"]);
         assert_eq!(entry.bundler_groups, vec!["default"]);
         assert!(!entry.bundler_require_all);
-        assert_eq!(entry.storage_services, vec!["amazon"]);
+        assert_eq!(
+            entry.rails,
+            [RailsFact::StorageService("amazon".to_string())]
+        );
     }
 
     #[test]
@@ -395,7 +395,6 @@ mod tests {
                         modules: vec![],
                         bundler_groups: vec![],
                         bundler_require_all: false,
-                        storage_services: vec![],
                     },
                 );
                 m

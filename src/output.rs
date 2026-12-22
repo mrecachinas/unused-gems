@@ -419,6 +419,10 @@ fn adapter_label(kind: &str) -> &'static str {
         "storage" => "storage service",
         "cache" => "cache store",
         "system_test" => "system test",
+        "mailer" => "mail delivery method",
+        "queue" => "queue adapter",
+        "setting" => "Rails setting",
+        "file_watcher" => "file watcher",
         _ => "adapter",
     }
 }

@@ -2993,61 +2993,6 @@ fn collect_attachment_services(bytes: &[u8], mask: &[u8], services: &mut Vec<Str
     }
 }
 
-fn collect_storage_config_services(bytes: &[u8], mask: &[u8], services: &mut Vec<String>) {
-    for start in memmem::find_iter(bytes, b"config") {
-        if is_skipped(mask, start)
-            || (start > 0
-                && !bytes[..start].ends_with(b"Rails.application.")
-                && (is_word_char(bytes[start - 1])
-                    || matches!(bytes[start - 1], b'.' | b':' | b'@' | b'$')))
-        {
-            continue;
-        }
-        let mut i = start;
-        let mut matched = true;
-        for token in [
-            b"config".as_slice(),
-            b".",
-            b"active_storage",
-            b".",
-            b"service",
-            b"=",
-        ] {
-            i = skip_whitespace(bytes, i);
-            if !bytes[i..].starts_with(token)
-                || (i..i + token.len()).any(|pos| is_skipped(mask, pos))
-            {
-                matched = false;
-                break;
-            }
-            i += token.len();
-        }
-        if !matched {
-            continue;
-        }
-        i = skip_whitespace(bytes, i);
-        if i >= bytes.len() || is_skipped(mask, i) {
-            continue;
-        }
-        if bytes[i] == b':' {
-            i += 1;
-            let start = i;
-            while i < bytes.len() && is_word_char(bytes[i]) && !is_skipped(mask, i) {
-                i += 1;
-            }
-            if i > start {
-                services.push(String::from_utf8_lossy(&bytes[start..i]).into_owned());
-                continue;
-            }
-        }
-        if let Some((name, _)) = extract_quoted(bytes, i) {
-            if !name.contains(&b'\\') && !name.windows(2).any(|pair| pair == b"#{") {
-                services.push(String::from_utf8_lossy(name).into_owned());
-            }
-        }
-    }
-}
-
 #[inline]
 fn skip_whitespace_inline(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
@@ -3354,8 +3299,10 @@ pub fn scan_source_tree_with_path_gems(
                                 | "cable.yml.erb"
                                 | "storage.yml"
                                 | "storage.yml.erb"
-                        ) && Path::new(rel_path_cow.as_ref()).parent()
-                            == Some(Path::new("config"));
+                        ) && path
+                            .parent()
+                            .and_then(Path::file_name)
+                            .is_some_and(|dir| dir == "config");
                         let mut shared_bytes = None;
                         let mut options = Vec::new();
                         if let Some(kind) = script {
@@ -3438,7 +3385,6 @@ pub fn scan_source_tree_with_path_gems(
                                     modules: Vec::new(),
                                     bundler_groups: entry.bundler_groups.clone(),
                                     bundler_require_all: entry.bundler_require_all,
-                                    storage_services: entry.storage_services.clone(),
                                     rails: entry.rails.clone(),
                                 };
                                 flush_buf.buf.push(file_result);
@@ -3475,9 +3421,6 @@ pub fn scan_source_tree_with_path_gems(
                                                 bundler_groups: file_result.bundler_groups.clone(),
                                                 bundler_require_all: file_result
                                                     .bundler_require_all,
-                                                storage_services: file_result
-                                                    .storage_services
-                                                    .clone(),
                                                 rails: file_result.rails.clone(),
                                             });
                                         }
@@ -3517,7 +3460,6 @@ pub fn scan_source_tree_with_path_gems(
     let mut rails = Vec::new();
     let mut bundler_groups: HashSet<String> = HashSet::new();
     let mut bundler_require_all = false;
-    let mut storage_services: HashSet<String> = HashSet::new();
     let mut file_owners = HashMap::new();
 
     for r in all_results {
@@ -3526,7 +3468,6 @@ pub fn scan_source_tree_with_path_gems(
             file_owners.insert(r.rel_path.clone(), r.owners);
         }
         rails.extend(r.rails.into_iter().map(|fact| (r.rel_path.clone(), fact)));
-        storage_services.extend(r.storage_services);
         for req in r.requires {
             requires.entry(req).or_default().insert(r.rel_path.clone());
         }
@@ -3575,7 +3516,6 @@ pub fn scan_source_tree_with_path_gems(
             script_files: all_script_files,
             config_files: config_files.into_inner().unwrap(),
             rails,
-            storage_services,
         },
         all_cache_updates,
     )
@@ -3777,36 +3717,28 @@ fn scan_file_bytes_with(
     let mut requires = Vec::new();
     let mut bundler_groups = Vec::new();
     let mut bundler_require_all = false;
-    let mut storage_services = Vec::new();
     let mut rails = Vec::new();
 
     if is_ruby && ATTACHED_FINDER.find(bytes).is_some() {
-        collect_attachment_services(bytes, &mask, &mut storage_services);
+        let mut services = Vec::new();
+        collect_attachment_services(bytes, &mask, &mut services);
+        rails.extend(services.into_iter().map(RailsFact::StorageService));
     }
-    let rel = Path::new(&rel_path);
-    if is_ruby
-        && (rel == Path::new("config/application.rb")
-            || (rel.parent() == Some(Path::new("config/environments"))
-                && rel.extension().is_some_and(|ext| ext == "rb")))
-    {
-        collect_storage_config_services(bytes, &mask, &mut storage_services);
-        static CACHE_RE: Lazy<BytesRegex> = Lazy::new(|| {
-            BytesRegex::new(
-                r"(?m)^[ \t]*((?:Rails\.application\.)?config\.cache_store)\s*=\s*:(\w+)",
-            )
-            .unwrap()
-        });
-        for cap in CACHE_RE.captures_iter(bytes) {
-            if !is_skipped(&mask, cap.get(1).unwrap().start())
-                && !is_skipped(&mask, cap.get(2).unwrap().start())
-            {
-                rails.push(RailsFact::CacheStore(
-                    String::from_utf8_lossy(&cap[2]).into_owned(),
-                ));
+    if is_ruby && crate::rails_config::is_rails_config(Path::new(&rel_path)) {
+        rails.extend(crate::rails_config::settings(bytes));
+    }
+
+    if is_ruby && is_puma_config(Path::new(&rel_path)) {
+        // `plugin :solid_queue` requires `puma/plugin/solid_queue`.
+        static PLUGIN_RE: Lazy<BytesRegex> =
+            Lazy::new(|| BytesRegex::new(r#"(?m)^[ \t]*(plugin)[ \t(]+[:"'](\w+)"#).unwrap());
+        for plugin in PLUGIN_RE.captures_iter(bytes) {
+            if !is_skipped(&mask, plugin.get(1).unwrap().start()) {
+                let name = String::from_utf8_lossy(&plugin[2]);
+                requires.push(format!("puma/plugin/{name}"));
             }
         }
     }
-
     if has_ruby_scan_tokens {
         scan_requires_filtered(bytes, &mask, &mut requires);
         scan_autoloads_filtered(bytes, &mask, &mut requires);
@@ -3822,9 +3754,15 @@ fn scan_file_bytes_with(
         let mut names = FileModuleSet::default();
         collect_module_names(bytes, &mask, &mut names);
         collect_middleware_refs(bytes, &mask, &mut names);
+        let browser_spec = is_ruby
+            .then(|| browser_spec(Path::new(&rel_path), bytes, &mask))
+            .flatten();
+        let runs_browser = browser_spec.is_some();
+        rails.extend(browser_spec.map(RailsFact::BrowserSpec));
         if (memmem::find(bytes, b"driven_by").is_some()
             || memmem::find(bytes, b"_driver").is_some())
-            && (names.contains(b"ActionDispatch::SystemTestCase".as_slice())
+            && (runs_browser
+                || names.contains(b"ActionDispatch::SystemTestCase".as_slice())
                 || names
                     .iter()
                     .any(|n| *n == b"Capybara" || n.starts_with(b"Capybara::")))
@@ -3886,9 +3824,45 @@ fn scan_file_bytes_with(
         modules: file_modules,
         bundler_groups,
         bundler_require_all,
-        storage_services,
         rails,
     })
+}
+
+/// `config/puma.rb` and `config/puma/production.rb`.
+fn is_puma_config(path: &Path) -> bool {
+    let mut names = path.ancestors().filter_map(Path::file_name);
+    let (file, parent, grandparent) = (names.next(), names.next(), names.next());
+    let config = Some(std::ffi::OsStr::new("config"));
+    (file == Some("puma.rb".as_ref()) && parent == config)
+        || (parent == Some("puma".as_ref()) && grandparent == config)
+}
+
+/// Why rspec-rails loads Capybara for a spec or support file: `type: :system`
+/// or `type: :feature`, given or inferred from the directory.
+fn browser_spec(path: &Path, bytes: &[u8], mask: &[u8]) -> Option<String> {
+    static TYPE_RE: Lazy<BytesRegex> = Lazy::new(|| {
+        BytesRegex::new(concat!(
+            r"\b(?:describe|context|feature|scenario|before|after|around|include|extend)\b",
+            r"[^\n]*?[ ,(](type:|:type[ \t]*=>)[ \t]*:(system|feature)\b"
+        ))
+        .unwrap()
+    });
+    let names = path.ancestors().filter_map(Path::file_name);
+    if !names.clone().skip(1).any(|name| name == "spec") {
+        return None;
+    }
+    let mut dirs = names.clone().skip(1).zip(names.skip(2));
+    if let Some((dir, _)) =
+        dirs.find(|(dir, parent)| *parent == "spec" && (*dir == "system" || *dir == "features"))
+    {
+        return Some(format!("spec/{}", dir.to_string_lossy()));
+    }
+    if memmem::find(bytes, b":system").is_none() && memmem::find(bytes, b":feature").is_none() {
+        return None;
+    }
+    let mut types = TYPE_RE.captures_iter(bytes);
+    let found = types.find(|found| !is_skipped(mask, found.get(1).unwrap().start()))?;
+    Some(format!("type: :{}", String::from_utf8_lossy(&found[2])))
 }
 
 /// `.rubocop.yml`, `.rubocop_todo.yml`, `rubocop-*.yml`, `.standard.yml`, ...
@@ -5404,6 +5378,26 @@ require 'data_only'
     }
 
     #[test]
+    fn puma_plugins_are_requires() {
+        let mut modules = HashMap::new();
+        let source = b"port 3000\nplugin :tmp_restart\n  plugin 'solid_queue' if ENV['X']\n# plugin :commented\n";
+        for (path, expected) in [
+            (
+                "config/puma.rb",
+                vec!["puma/plugin/tmp_restart", "puma/plugin/solid_queue"],
+            ),
+            (
+                "apps/api/config/puma/production.rb",
+                vec!["puma/plugin/tmp_restart", "puma/plugin/solid_queue"],
+            ),
+            ("lib/puma.rb", vec![]),
+        ] {
+            let result = scan_file_bytes(path, "", source, &mut modules);
+            assert_eq!(result.unwrap().requires, expected, "{path}");
+        }
+    }
+
+    #[test]
     fn scan_source_tree_skips_vendor() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("vendor")).unwrap();
@@ -5732,87 +5726,54 @@ require 'data_only'
     }
 
     #[test]
-    fn attachment_services_survive_cache_round_trip() {
+    fn rails_facts_survive_cache_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("user.rb"),
-            "has_one_attached :avatar, service: :amazon\n",
-        )
-        .unwrap();
-        let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
-        let (first, updates) = scan_source_tree(dir.path(), &[], cache);
-        assert!(first.storage_services.contains("amazon"));
-        let mut cache = crate::cache::FileCache::load(dir.path());
-        for update in updates {
-            cache.put(update);
+        let setting = "config.active_storage.service = :google\n";
+        for (file, source) in [
+            (
+                "app/user.rb",
+                "has_one_attached :avatar, service: :amazon\n",
+            ),
+            ("config/environments/production.rb", setting),
+            ("spec/dummy/config/application.rb", setting),
+            ("lib/unrelated.rb", setting),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
         }
-        cache.save();
-
-        let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
-        let (second, updates) = scan_source_tree(dir.path(), &[], cache);
-        assert!(
-            updates.is_empty(),
-            "second scan should be served from cache"
-        );
-        assert!(second.storage_services.contains("amazon"));
-    }
-
-    #[test]
-    fn storage_config_services_are_collected_from_code_only() {
-        let input = br##"config.active_storage.service = :amazon
-config . active_storage . service =
-  "google"
-config.active_storage.service = :'quoted'
-config.active_storage.service = "dynamic_#{region}"
-# config.active_storage.service = :comment
-text = "config.active_storage.service = :string"
-text = <<~DOC
-config.active_storage.service = :heredoc
-DOC
-other_config.active_storage.service = :other
-object.config.active_storage.service = :receiver
-config.active_storage.service_name = :suffix
-config.active_storage.service == :comparison
-config.active_storage.service = # :comment_value
-  :after_comment
-text = "#{config.active_storage.service = :interpolation}"
-"##;
-        let mask = build_skip_mask(input, true, LineCommentKind::Hash);
-        let mut services = Vec::new();
-        collect_storage_config_services(input, &mask, &mut services);
-        assert_eq!(services, ["amazon", "google", "quoted", "interpolation"]);
-    }
-
-    #[test]
-    fn storage_config_services_survive_cache_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join("config/environments");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(
-            cfg.join("production.rb"),
-            "config.active_storage.service = :amazon\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("unrelated.rb"),
-            "config.active_storage.service = :unrelated\n",
-        )
-        .unwrap();
-        let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
-        let (first, updates) = scan_source_tree(dir.path(), &[], cache);
+        let scan = || {
+            let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
+            let (scan, updates) = scan_source_tree(dir.path(), &[], cache);
+            let mut services: Vec<_> = scan
+                .rails
+                .into_iter()
+                .filter_map(|(file, fact)| match fact {
+                    RailsFact::StorageService(name) => Some((file.replace('\\', "/"), name)),
+                    _ => None,
+                })
+                .collect();
+            services.sort();
+            (services, updates)
+        };
+        let (first, updates) = scan();
+        let expected = [
+            ("app/user.rb", "amazon"),
+            ("config/environments/production.rb", "google"),
+            ("spec/dummy/config/application.rb", "google"),
+        ];
         assert_eq!(
-            first.storage_services,
-            HashSet::from(["amazon".to_string()])
+            first,
+            expected.map(|(file, name)| (file.to_string(), name.to_string()))
         );
         let mut cache = crate::cache::FileCache::load(dir.path());
         for update in updates {
             cache.put(update);
         }
         cache.save();
-        let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
-        let (second, updates) = scan_source_tree(dir.path(), &[], cache);
+        let (second, updates) = scan();
         assert!(updates.is_empty(), "expected cache hits");
-        assert_eq!(second.storage_services, first.storage_services);
+        assert_eq!(second, first);
     }
 
     #[test]

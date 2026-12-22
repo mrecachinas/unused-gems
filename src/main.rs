@@ -21,6 +21,14 @@ struct BundleIndex {
     vendor: HashMap<String, PathBuf>,
 }
 
+/// A gem that Rails loads because of a setting, not a require or constant.
+struct ConfigEvidence {
+    gem: String,
+    adapter: String,
+    kind: &'static str,
+    source: String,
+}
+
 impl BundleIndex {
     fn declares(&self, gem: &types::GemEntry) -> bool {
         self.names.binary_search(&gem.name).is_ok()
@@ -132,7 +140,16 @@ struct Cli {
     directory: String,
 }
 
+/// Prism and its visitors recurse on nested code, up to 10,000 levels, which
+/// overflows the default 2 MiB. Unused stack doesn't take up memory.
+const WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
 fn main() {
+    // Read when the first thread starts. The walker has no setting for it.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        std::env::set_var("RUST_MIN_STACK", WORKER_STACK_BYTES.to_string());
+    }
+
     let cli = Cli::parse();
 
     let dir = Path::new(&cli.directory)
@@ -362,25 +379,9 @@ fn main() {
     if !cli.quiet {
         eprintln!("Found {} gem(s) in Gemfile", gems.len());
     }
-    let db_adapters = timed!(
-        "scan_db_adapters",
-        scan_database_adapters(&scan_results, adapter_overrides)
-    );
-    let cable_adapters = timed!(
-        "scan_cable_adapters",
-        scan_cable_adapters(&scan_results, adapter_overrides)
-    );
-    let cache_config_adapters = timed!(
-        "scan_cache_config",
-        scan_cache_config(&scan_results, adapter_overrides)
-    );
-    let storage_adapters = timed!(
-        "scan_storage_adapters",
-        scan_storage_adapters(
-            &scan_results,
-            adapter_overrides,
-            &scan_results.storage_services
-        )
+    let config_evidence = timed!(
+        "scan_rails_config",
+        scan_rails_config(&scan_results, &gems, adapter_overrides)
     );
 
     // Apply cache updates from the walk
@@ -438,26 +439,6 @@ fn main() {
     let detailed = baseline.is_none()
         && !cli.sarif
         && (cli.output == "json" || (cli.output == "text" && cli.verbose));
-    let mut adapter_evidence: Vec<(&str, &str, &str, &str)> = Vec::new();
-    for (adapter_map, kind, source) in [
-        (&db_adapters, "database", "config/database.yml"),
-        (&cable_adapters, "cable", "config/cable.yml"),
-        (&storage_adapters, "storage", "config/storage.yml"),
-    ] {
-        let Some((source, _)) = yaml_config(&scan_results, source) else {
-            continue;
-        };
-        for (gem_name, adapter) in adapter_map {
-            adapter_evidence.push((gem_name, adapter, kind, source));
-        }
-    }
-    for (gem_name, (store, source)) in &cache_config_adapters {
-        adapter_evidence.push((gem_name, store, "cache", source));
-    }
-    let system_test_gems = scan_system_test_drivers(&scan_results);
-    for (gem_name, (driver, source)) in &system_test_gems {
-        adapter_evidence.push((gem_name, driver, "system_test", source));
-    }
     let match_all = |gems: &[types::GemEntry]| {
         let mut results = timed!(
             "match_gem_usage",
@@ -468,22 +449,21 @@ fn main() {
                 detailed
             )
         );
-        for &(gem_name, adapter, kind, source) in &adapter_evidence {
-            if scan_results.file_is_owned_by(source, gem_name) {
+        for found in &config_evidence {
+            if scan_results.file_is_owned_by(&found.source, &found.gem) {
                 continue;
             }
-            if let Some(result) = results.get_mut(gem_name) {
+            if let Some(result) = results.get_mut(&found.gem) {
+                result.status = GemStatus::Used;
                 if !detailed {
-                    result.status = GemStatus::Used;
                     continue;
                 }
                 result.evidence.push(types::Evidence::DatabaseAdapter {
-                    adapter: adapter.to_string(),
-                    kind: kind.to_string(),
-                    source: source.to_string(),
+                    adapter: found.adapter.clone(),
+                    kind: found.kind.to_string(),
+                    source: found.source.clone(),
                 });
-                result.files.push(source.to_string());
-                result.status = GemStatus::Used;
+                result.files.push(found.source.clone());
             }
         }
 
@@ -842,11 +822,34 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-fn yaml_config<'a>(scan: &'a types::ScanResults, path: &str) -> Option<(&'a str, &'a str)> {
-    scan.config_files
-        .get_key_value(path)
-        .or_else(|| scan.config_files.get_key_value(&format!("{path}.erb")))
-        .map(|(file, content)| (file.as_str(), content.as_str()))
+fn scan_rails_config(
+    scan: &types::ScanResults,
+    gems: &[types::GemEntry],
+    overrides: &adapters::AdapterOverrides,
+) -> Vec<ConfigEvidence> {
+    let mut found = scan_database_adapters(scan, overrides);
+    found.extend(scan_cable_adapters(scan, overrides));
+    found.extend(scan_storage_adapters(scan, overrides));
+    found.extend(scan_rails_settings(scan, gems, overrides));
+    found.extend(scan_implicit_drivers(scan));
+    found
+}
+
+/// Every app's copy of a Rails YAML file as (path, content), e.g. the root
+/// app's `config/database.yml` and `spec/dummy/config/database.yml`. The
+/// `.erb` variant only counts where there is no plain file.
+fn yaml_configs<'a>(scan: &'a types::ScanResults, name: &str) -> Vec<(&'a str, &'a str)> {
+    let mut configs: Vec<_> = scan
+        .config_files
+        .iter()
+        .filter(|(path, _)| match path.strip_suffix(".erb") {
+            Some(plain) => plain.ends_with(name) && !scan.config_files.contains_key(plain),
+            None => path.ends_with(name),
+        })
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    configs.sort();
+    configs
 }
 
 fn strip_erb_blocks(input: &str) -> String {
@@ -886,180 +889,259 @@ fn strip_erb_blocks(input: &str) -> String {
     out
 }
 
-/// Scan config/database.yml (or .yml.erb) for adapter: values and map them to gem names.
+/// `adapter:` values in a Rails YAML file, including the literals of an ERB
+/// expression: `<%= ENV.fetch("DB_ADAPTER", "postgresql") %>`.
+fn yaml_adapters(raw: &str) -> Vec<String> {
+    static ADAPTER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?m)^[ \t]*adapter:[ \t]*(\S+)").unwrap()
+    });
+    static ERB_ADAPTER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?m)^[ \t]*adapter:[ \t]*["']?<%=(.*?)%>"#).unwrap()
+    });
+    let content = strip_erb_blocks(raw);
+    let mut adapters: Vec<String> = ADAPTER_RE
+        .captures_iter(&content)
+        .map(|value| value[1].trim_matches(['\'', '"']).to_string())
+        .collect();
+    for expression in ERB_ADAPTER_RE.captures_iter(raw) {
+        let literals = adapters::string_literals(expression.get(1).unwrap().as_str());
+        // Not the name of an environment variable.
+        let literals = literals
+            .into_iter()
+            .filter(|literal| !literal.bytes().any(|b| b.is_ascii_uppercase()));
+        adapters.extend(literals.map(str::to_string));
+    }
+    adapters
+}
+
+/// Scan config/database.yml files for adapters and database URLs.
 fn scan_database_adapters(
     scan: &types::ScanResults,
     overrides: &adapters::AdapterOverrides,
-) -> std::collections::HashMap<String, String> {
-    let Some((_, raw)) = yaml_config(scan, "config/database.yml") else {
-        return HashMap::new();
-    };
-    let content = strip_erb_blocks(raw);
-
-    static ADAPTER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"(?m)^[ \t]*adapter:[ \t]*(\S+)").unwrap()
-    });
-    // `url:` values are read from the raw source so an ERB literal default
-    // (`ENV.fetch("DATABASE_URL", "postgres://…")`) can supply the scheme.
+) -> Vec<ConfigEvidence> {
+    // Keep ERB so that a literal default can supply the scheme
+    // (`ENV.fetch("DATABASE_URL", "postgres://…")`).
     static URL_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"(?m)^[ \t]*url:[ \t]*(.+?)[ \t]*$").unwrap()
     });
-
-    let mut found: Vec<String> = ADAPTER_RE
-        .captures_iter(&content)
-        .map(|cap| cap[1].trim_matches(|c| c == '\'' || c == '"').to_string())
-        .collect();
-    found.extend(
-        URL_RE
-            .captures_iter(raw)
-            .filter_map(|cap| adapters::database_url_adapter(&cap[1])),
-    );
-
-    let mut adapters = std::collections::HashMap::new();
-    for adapter in found {
-        for gem_name in adapters::database_gems(&adapter, overrides) {
-            adapters.insert(gem_name, adapter.clone());
+    let mut found = Vec::new();
+    for (source, raw) in yaml_configs(scan, "config/database.yml") {
+        let urls = URL_RE.captures_iter(raw);
+        let urls = urls.filter_map(|url| adapters::database_url_adapter(&url[1]));
+        for adapter in yaml_adapters(raw).into_iter().chain(urls) {
+            for gem in adapters::database_gems(&adapter, overrides) {
+                found.push(ConfigEvidence {
+                    gem,
+                    adapter: adapter.clone(),
+                    kind: "database",
+                    source: source.to_string(),
+                });
+            }
         }
     }
-    adapters
+    found
 }
 
-/// Scan config/cable.yml (or .yml.erb) for adapter: values and map them to gem names.
+/// Scan config/cable.yml files for Action Cable adapters.
 fn scan_cable_adapters(
     scan: &types::ScanResults,
     overrides: &adapters::AdapterOverrides,
-) -> std::collections::HashMap<String, String> {
-    let Some((_, raw)) = yaml_config(scan, "config/cable.yml") else {
-        return HashMap::new();
-    };
-    let content = strip_erb_blocks(raw);
-
-    static ADAPTER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"(?m)^[ \t]*adapter:[ \t]*(\S+)").unwrap()
-    });
-
-    let mut adapters = std::collections::HashMap::new();
-    for cap in ADAPTER_RE.captures_iter(&content) {
-        let adapter = cap[1].trim_matches(|c| c == '\'' || c == '"');
-        if let Some(gem_name) = adapters::cable_gem(adapter, overrides) {
-            adapters.insert(gem_name, adapter.to_string());
+) -> Vec<ConfigEvidence> {
+    let mut found = Vec::new();
+    for (source, raw) in yaml_configs(scan, "config/cable.yml") {
+        for adapter in yaml_adapters(raw) {
+            if let Some(gem) = adapters::cable_gem(&adapter, overrides) {
+                found.push(ConfigEvidence {
+                    gem,
+                    adapter,
+                    kind: "cable",
+                    source: source.to_string(),
+                });
+            }
         }
     }
-    adapters
+    found
 }
 
-/// Scan config/storage.yml (or .yml.erb) for service: values and map them to gem names.
-/// Services are selected by configuration and attachment declarations collected
-/// during the source walk. Mirror services credit their backing adapters.
+/// Scan config/storage.yml files for the services that settings and attachment
+/// declarations select, or all of them when the setting is only known at run
+/// time. Mirror services credit their backing adapters.
 fn scan_storage_adapters(
     scan: &types::ScanResults,
     overrides: &adapters::AdapterOverrides,
-    selected_services: &HashSet<String>,
-) -> std::collections::HashMap<String, String> {
-    let Some((storage_yml, raw)) = yaml_config(scan, "config/storage.yml") else {
-        return HashMap::new();
+) -> Vec<ConfigEvidence> {
+    let configs = yaml_configs(scan, "config/storage.yml");
+    let app_dir = |source: &str| source.rfind("config/storage.yml").unwrap_or(0);
+    // A selection applies to the app that contains it. Code outside of every
+    // app, such as a shared engine, can select a service of any of them.
+    let app_of = |file: &str| {
+        let apps = configs.iter().map(|(source, _)| &source[..app_dir(source)]);
+        let own = apps.filter(|app| file.starts_with(app));
+        own.max_by_key(|app| app.len())
     };
-    let content = strip_erb_blocks(raw);
-
-    let mut services = match serde_yaml::from_str::<serde_yaml::Value>(&content) {
-        Ok(services) => services,
-        Err(error) => {
-            eprintln!("Warning: could not parse {}: {error}", storage_yml);
-            return std::collections::HashMap::new();
-        }
-    };
-    if let Err(error) = services.apply_merge() {
-        eprintln!("Warning: could not merge {}: {error}", storage_yml);
-        return std::collections::HashMap::new();
-    }
-
-    let mut adapters = std::collections::HashMap::new();
-    let mut pending: Vec<&str> = selected_services.iter().map(String::as_str).collect();
-    let mut visited = HashSet::new();
-    while let Some(name) = pending.pop() {
-        if !visited.insert(name) {
-            continue;
-        }
-        let Some(config) = services.get(name) else {
-            continue;
-        };
-        let Some(service) = config.get("service").and_then(serde_yaml::Value::as_str) else {
-            continue;
-        };
-        if let Some(gem) = adapters::storage_gem(service, overrides) {
-            adapters.insert(gem, service.to_string());
-        }
-        if service == "Mirror" {
-            if let Some(primary) = config.get("primary").and_then(serde_yaml::Value::as_str) {
-                pending.push(primary);
-            }
-            if let Some(mirrors) = config
-                .get("mirrors")
-                .and_then(serde_yaml::Value::as_sequence)
-            {
-                pending.extend(mirrors.iter().filter_map(serde_yaml::Value::as_str));
-            }
-        }
-    }
-    adapters
-}
-
-/// Scan config/environments/*.rb and config/application.rb for cache_store settings.
-/// Maps gem → (store, relative source file).
-fn scan_cache_config(
-    scan: &types::ScanResults,
-    overrides: &adapters::AdapterOverrides,
-) -> std::collections::HashMap<String, (String, String)> {
-    let mut adapters = std::collections::HashMap::new();
+    let mut selections: Vec<(Option<&str>, &types::RailsFact)> = Vec::new();
     for (file, fact) in &scan.rails {
-        if let types::RailsFact::CacheStore(store) = fact {
-            if let Some(gem) = adapters::cache_gem(store, overrides) {
-                adapters.insert(gem, (store.clone(), file.replace('\\', "/")));
-            }
+        if matches!(
+            fact,
+            types::RailsFact::StorageService(_) | types::RailsFact::DynamicStorageService
+        ) {
+            selections.push((app_of(&file.replace('\\', "/")), fact));
         }
     }
-    adapters
-}
 
-/// Rails system tests load Capybara implicitly and pick a driver by symbol
-/// (`driven_by :selenium`), so neither gem is required or referenced by
-/// constant. Maps gem → (driver or base class, relative file).
-fn scan_system_test_drivers(
-    scan_results: &types::ScanResults,
-) -> HashMap<String, (String, String)> {
-    const SYSTEM_TEST_CASE: &str = "ActionDispatch::SystemTestCase";
-
-    let mut found = HashMap::new();
-    if let Some(module_files) = scan_results.modules.get(SYSTEM_TEST_CASE) {
-        if let Some(file) = module_files
-            .iter()
-            .filter(|file| !scan_results.file_is_owned_by(file, "capybara"))
-            .min()
-        {
-            found.insert(
-                "capybara".to_string(),
-                (SYSTEM_TEST_CASE.to_string(), file.to_string()),
-            );
-        }
-    }
-    for (file, fact) in &scan_results.rails {
-        if let types::RailsFact::Driver(driver) = fact {
-            let gem = match driver.as_str() {
-                d if d.starts_with("selenium") => "selenium-webdriver",
-                "cuprite" => "cuprite",
-                "apparition" => "apparition",
-                "poltergeist" => "poltergeist",
-                "webkit" => "capybara-webkit",
-                "playwright" => "capybara-playwright-driver",
-                _ => continue,
-            };
-            if scan_results.file_is_owned_by(file, gem) {
+    let mut found = Vec::new();
+    for &(source, raw) in &configs {
+        let content = strip_erb_blocks(raw);
+        let mut services = match serde_yaml::from_str::<serde_yaml::Value>(&content) {
+            Ok(services) => services,
+            Err(error) => {
+                eprintln!("Warning: could not parse {source}: {error}");
                 continue;
             }
-            found
-                .entry(gem.to_string())
-                .or_insert_with(|| (driver.clone(), file.clone()));
+        };
+        if let Err(error) = services.apply_merge() {
+            eprintln!("Warning: could not merge {source}: {error}");
+            continue;
         }
+
+        let mut pending: Vec<&str> = Vec::new();
+        for (app, fact) in &selections {
+            if app.is_some_and(|app| app != &source[..app_dir(source)]) {
+                continue;
+            }
+            match fact {
+                types::RailsFact::StorageService(name) => pending.push(name),
+                _ => pending.extend(
+                    services
+                        .as_mapping()
+                        .into_iter()
+                        .flat_map(|services| services.keys())
+                        .filter_map(serde_yaml::Value::as_str),
+                ),
+            }
+        }
+        let mut visited = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if !visited.insert(name) {
+                continue;
+            }
+            let Some(config) = services.get(name) else {
+                continue;
+            };
+            let Some(service) = config.get("service").and_then(serde_yaml::Value::as_str) else {
+                continue;
+            };
+            if let Some(gem) = adapters::storage_gem(service, overrides) {
+                found.push(ConfigEvidence {
+                    gem,
+                    adapter: service.to_string(),
+                    kind: "storage",
+                    source: source.to_string(),
+                });
+            }
+            if service == "Mirror" {
+                if let Some(primary) = config.get("primary").and_then(serde_yaml::Value::as_str) {
+                    pending.push(primary);
+                }
+                if let Some(mirrors) = config
+                    .get("mirrors")
+                    .and_then(serde_yaml::Value::as_sequence)
+                {
+                    pending.extend(mirrors.iter().filter_map(serde_yaml::Value::as_str));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Settings in config/application.rb, environments and initializers that name a
+/// gem: cache stores, mail delivery methods, queue adapters and `config.<gem>`.
+fn scan_rails_settings(
+    scan: &types::ScanResults,
+    gems: &[types::GemEntry],
+    overrides: &adapters::AdapterOverrides,
+) -> Vec<ConfigEvidence> {
+    use types::RailsFact::*;
+    let named = |setting: &str| -> Vec<String> {
+        let gems = gems.iter().map(|gem| &gem.name);
+        gems.filter(|gem| adapters::setting_names_gem(setting, gem))
+            .cloned()
+            .collect()
+    };
+    let mut found = Vec::new();
+    for (file, fact) in &scan.rails {
+        let (kind, adapter, gems) = match fact {
+            CacheStore(store) => {
+                let gem = adapters::cache_gem(store, overrides);
+                ("cache", store.clone(), gem.into_iter().collect())
+            }
+            DeliveryMethod(method) => ("mailer", method.clone(), named(method)),
+            QueueAdapter(adapter) => ("queue", adapter.clone(), named(adapter)),
+            Namespace(name) => ("setting", format!("config.{name}"), named(name)),
+            _ => continue,
+        };
+        for gem in gems {
+            found.push(ConfigEvidence {
+                gem,
+                adapter: adapter.clone(),
+                kind,
+                source: file.replace('\\', "/"),
+            });
+        }
+    }
+    found
+}
+
+/// Gems that Rails and Capybara load for a constant of their own or for a
+/// driver symbol (`driven_by :selenium`), so that nothing requires them.
+fn scan_implicit_drivers(scan: &types::ScanResults) -> Vec<ConfigEvidence> {
+    let mut found = Vec::new();
+    for (constant, gem, kind) in [
+        ("ActionDispatch::SystemTestCase", "capybara", "system_test"),
+        (
+            "Capybara::Selenium::Driver",
+            "selenium-webdriver",
+            "system_test",
+        ),
+        (
+            "ActiveSupport::EventedFileUpdateChecker",
+            "listen",
+            "file_watcher",
+        ),
+    ] {
+        for file in scan.modules.get(constant).into_iter().flatten() {
+            found.push(ConfigEvidence {
+                gem: gem.to_string(),
+                adapter: constant.to_string(),
+                kind,
+                source: file.to_string(),
+            });
+        }
+    }
+    for (file, fact) in &scan.rails {
+        let (gem, adapter) = match fact {
+            types::RailsFact::BrowserSpec(reason) => ("capybara", reason),
+            types::RailsFact::Driver(driver) => {
+                let gem = match driver.as_str() {
+                    d if d.starts_with("selenium") => "selenium-webdriver",
+                    "cuprite" => "cuprite",
+                    "apparition" => "apparition",
+                    "poltergeist" => "poltergeist",
+                    "webkit" => "capybara-webkit",
+                    "playwright" => "capybara-playwright-driver",
+                    _ => continue,
+                };
+                (gem, driver)
+            }
+            _ => continue,
+        };
+        found.push(ConfigEvidence {
+            gem: gem.to_string(),
+            adapter: adapter.clone(),
+            kind: "system_test",
+            source: file.clone(),
+        });
     }
     found
 }
@@ -1383,8 +1465,7 @@ mod tests {
         writeln!(f, "  host: <%= ENV['DB_HOST'] %>").unwrap();
         drop(f);
 
-        let adapters =
-            scan_database_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert_eq!(adapters.get("pg").map(|s| s.as_str()), Some("postgresql"));
     }
 
@@ -1399,8 +1480,7 @@ mod tests {
         )
         .unwrap();
 
-        let adapters =
-            scan_database_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert!(!adapters.contains_key("<%="));
         assert!(adapters.is_empty());
     }
@@ -1416,8 +1496,7 @@ mod tests {
         )
         .unwrap();
 
-        let adapters =
-            scan_database_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         for (gem, adapter) in [
             ("activerecord-postgis-adapter", "postgis"),
             ("pg", "postgis"),
@@ -1448,8 +1527,7 @@ mod tests {
         )
         .unwrap();
 
-        let adapters =
-            scan_cable_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert_eq!(adapters.len(), 1);
         assert_eq!(adapters.get("redis").map(String::as_str), Some("redis"));
     }
@@ -1474,8 +1552,7 @@ mod tests {
         )
         .unwrap();
 
-        let adapters =
-            scan_cable_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert_eq!(adapters.get("redis").map(|s| s.as_str()), Some("redis"));
     }
 
@@ -1497,7 +1574,7 @@ mod tests {
         )
         .unwrap();
 
-        let adapters = storage_adapters_after_walk(tmp.path());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert_eq!(adapters.get("aws-sdk-s3").map(|s| s.as_str()), Some("S3"));
     }
 
@@ -1527,7 +1604,7 @@ unused: {service: AzureStorage}
                 format!("config.active_storage.service = :{name}\n"),
             )
             .unwrap();
-            let adapters = storage_adapters_after_walk(tmp.path());
+            let adapters = rails_config_gems(tmp.path(), &[]);
             let (gem, service) = if name == "quoted" {
                 ("google-cloud-storage", "GCS")
             } else {
@@ -1565,7 +1642,7 @@ unused: {service: AzureStorage}
             "config.active_storage.service = :mirror\n",
         )
         .unwrap();
-        let adapters = storage_adapters_after_walk(tmp.path());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert_eq!(adapters.len(), 2, "{adapters:?}");
         assert_eq!(adapters.get("aws-sdk-s3").map(String::as_str), Some("S3"));
         assert_eq!(
@@ -1581,7 +1658,7 @@ unused: {service: AzureStorage}
             "has_one_attached :avatar, service: :mirror\n",
         )
         .unwrap();
-        assert_eq!(storage_adapters_after_walk(tmp.path()), adapters);
+        assert_eq!(rails_config_gems(tmp.path(), &[]), adapters);
     }
 
     #[test]
@@ -1618,7 +1695,7 @@ config.active_storage.service = :amazon
 "##,
         )
         .unwrap();
-        assert!(storage_adapters_after_walk(tmp.path()).is_empty());
+        assert!(rails_config_gems(tmp.path(), &[]).is_empty());
     }
 
     #[test]
@@ -1626,12 +1703,12 @@ config.active_storage.service = :amazon
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         std::fs::write(tmp.path().join("config/storage.yml"), "amazon: [\n").unwrap();
-        assert!(scan_storage_adapters(
-            &walk(tmp.path()),
-            &adapters::AdapterOverrides::default(),
-            &HashSet::from(["amazon".to_string()])
+        std::fs::write(
+            tmp.path().join("config/application.rb"),
+            "config.active_storage.service = :amazon\n",
         )
-        .is_empty());
+        .unwrap();
+        assert!(rails_config_gems(tmp.path(), &[]).is_empty());
     }
 
     fn walk(dir: &Path) -> types::ScanResults {
@@ -1639,13 +1716,11 @@ config.active_storage.service = :amazon
         scanner::scan_source_tree(dir, &scanner::default_skip_dirs(), cache).0
     }
 
-    fn storage_adapters_after_walk(dir: &std::path::Path) -> HashMap<String, String> {
-        let results = walk(dir);
-        scan_storage_adapters(
-            &results,
-            &adapters::AdapterOverrides::default(),
-            &results.storage_services,
-        )
+    /// Gem → adapter for everything Rails configuration loads, given a Gemfile.
+    fn rails_config_gems(dir: &Path, gemfile: &[&str]) -> HashMap<String, String> {
+        let gems: Vec<_> = gemfile.iter().map(|name| gem(name, &[])).collect();
+        let found = scan_rails_config(&walk(dir), &gems, &adapters::AdapterOverrides::default());
+        found.into_iter().map(|e| (e.gem, e.adapter)).collect()
     }
 
     #[test]
@@ -1666,7 +1741,7 @@ config.active_storage.service = :amazon
         )
         .unwrap();
 
-        let adapters = storage_adapters_after_walk(tmp.path());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert_eq!(adapters.get("aws-sdk-s3").map(String::as_str), Some("S3"));
     }
 
@@ -1688,7 +1763,7 @@ config.active_storage.service = :amazon
         )
         .unwrap();
 
-        let adapters = storage_adapters_after_walk(tmp.path());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert_eq!(adapters.get("aws-sdk-s3").map(String::as_str), Some("S3"));
         assert_eq!(
             adapters.get("google-cloud-storage").map(String::as_str),
@@ -1714,7 +1789,7 @@ config.active_storage.service = :amazon
         )
         .unwrap();
 
-        let adapters = storage_adapters_after_walk(tmp.path());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert!(adapters.is_empty(), "{adapters:?}");
     }
 
@@ -1729,55 +1804,184 @@ config.active_storage.service = :amazon
         )
         .unwrap();
 
-        let adapters = scan_cache_config(&walk(tmp.path()), &adapters::AdapterOverrides::default());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         assert!(!adapters.contains_key("dalli"));
     }
 
-    #[test]
-    fn scan_cache_config_records_source_file() {
+    /// Writes `files` and returns (gem, adapter, kind, source), sorted.
+    fn rails_config_evidence(
+        files: &[(&str, &str)],
+        gemfile: &[&str],
+    ) -> Vec<(String, String, String, String)> {
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = tmp.path().join("config").join("environments");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(
-            cfg.join("production.rb"),
-            "config.cache_store = :redis_cache_store\nconfig.cache_store = :memory_store\n",
-        )
-        .unwrap();
+        for (path, content) in files {
+            let path = tmp.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let gems: Vec<_> = gemfile.iter().map(|name| gem(name, &[])).collect();
+        let overrides = adapters::AdapterOverrides::default();
+        let mut found: Vec<_> = scan_rails_config(&walk(tmp.path()), &gems, &overrides)
+            .into_iter()
+            .map(|e| {
+                let source = e.source.replace('\\', "/");
+                (e.gem, e.adapter, e.kind.to_string(), source)
+            })
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
 
-        let adapters = scan_cache_config(&walk(tmp.path()), &adapters::AdapterOverrides::default());
-        assert_eq!(adapters.len(), 1);
-        assert_eq!(
-            adapters.get("redis"),
-            Some(&(
-                "redis_cache_store".to_string(),
-                "config/environments/production.rb".to_string()
-            ))
+    fn assert_evidence(
+        files: &[(&str, &str)],
+        gemfile: &[&str],
+        expected: &[(&str, &str, &str, &str)],
+    ) {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(a, b, c, d)| (a.to_string(), b.to_string(), c.to_string(), d.to_string()))
+            .collect();
+        assert_eq!(rails_config_evidence(files, gemfile), expected);
+    }
+
+    #[test]
+    fn scan_rails_config_records_every_source_file() {
+        let production = "config/environments/production.rb";
+        assert_evidence(
+            &[
+                (
+                    production,
+                    "config.cache_store = :redis_cache_store\nconfig.cache_store = :memory_store\n",
+                ),
+                (
+                    "config/environments/staging.rb",
+                    "config.cache_store = ENV['CACHE'] ? [:redis_cache_store, {}] : :null_store\n",
+                ),
+            ],
+            &[],
+            &[
+                ("redis", "redis_cache_store", "cache", production),
+                (
+                    "redis",
+                    "redis_cache_store",
+                    "cache",
+                    "config/environments/staging.rb",
+                ),
+            ],
         );
     }
 
     #[test]
-    fn scan_system_test_drivers_credits_capybara_and_driver_gems() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join("test")).unwrap();
-        std::fs::write(
-            tmp.path().join("test/application_system_test_case.rb"),
-            "class ApplicationSystemTestCase < ActionDispatch::SystemTestCase\n  driven_by :selenium, using: :headless_chrome\nend\n",
-        )
-        .unwrap();
-        let found = scan_system_test_drivers(&walk(tmp.path()));
-        let file = Path::new("test")
-            .join("application_system_test_case.rb")
-            .display()
-            .to_string();
-        assert_eq!(
-            found.get("capybara"),
-            Some(&("ActionDispatch::SystemTestCase".to_string(), file.clone()))
+    fn scan_rails_config_credits_implicitly_loaded_gems() {
+        let test_case = "test/application_system_test_case.rb";
+        let development = "config/environments/development.rb";
+        assert_evidence(
+            &[
+                (
+                    test_case,
+                    "class ApplicationSystemTestCase < ActionDispatch::SystemTestCase\n  driven_by :selenium, using: :headless_chrome\nend\n",
+                ),
+                (
+                    "spec/support/capybara.rb",
+                    "Capybara.register_driver(:chrome) { |app| Capybara::Selenium::Driver.new(app) }\n",
+                ),
+                (
+                    "spec/support/system.rb",
+                    "RSpec.configure do |config|\n  config.before(:each, type: :system) do\n    driven_by :cuprite\n  end\nend\n",
+                ),
+                ("spec/features/login_spec.rb", "RSpec.describe('Login') {}\n"),
+                ("app/message.rb", "Message.create(type: :system)\n"),
+                (
+                    development,
+                    "Rails.application.configure do\n  config.file_watcher = ActiveSupport::EventedFileUpdateChecker\n  config.action_mailer.delivery_method = :letter_opener\n  config.active_job.queue_adapter = :async\n  config.web_console.permissions = '10.0.0.0/8'\nend\n",
+                ),
+            ],
+            &["letter_opener", "async", "web-console", "lograge"],
+            &[
+                (
+                    "capybara",
+                    "ActionDispatch::SystemTestCase",
+                    "system_test",
+                    test_case,
+                ),
+                (
+                    "capybara",
+                    "spec/features",
+                    "system_test",
+                    "spec/features/login_spec.rb",
+                ),
+                (
+                    "capybara",
+                    "type: :system",
+                    "system_test",
+                    "spec/support/system.rb",
+                ),
+                (
+                    "cuprite",
+                    "cuprite",
+                    "system_test",
+                    "spec/support/system.rb",
+                ),
+                ("letter_opener", "letter_opener", "mailer", development),
+                (
+                    "listen",
+                    "ActiveSupport::EventedFileUpdateChecker",
+                    "file_watcher",
+                    development,
+                ),
+                (
+                    "selenium-webdriver",
+                    "Capybara::Selenium::Driver",
+                    "system_test",
+                    "spec/support/capybara.rb",
+                ),
+                ("selenium-webdriver", "selenium", "system_test", test_case),
+                ("web-console", "config.web_console", "setting", development),
+            ],
         );
-        assert_eq!(
-            found.get("selenium-webdriver"),
-            Some(&("selenium".to_string(), file))
+    }
+
+    #[test]
+    fn scan_rails_config_keeps_apps_apart() {
+        let storage =
+            "amazon: {service: S3}\nazure: {service: AzureStorage}\nlocal: {service: Disk}\n";
+        let api = "apps/api/config/storage.yml";
+        let web = "apps/web/config/storage.yml";
+        assert_evidence(
+            &[
+                (api, storage),
+                (web, storage),
+                (
+                    "apps/api/config/environments/production.rb",
+                    "config.active_storage.service = ENV.fetch('STORAGE', 'local').to_sym\n",
+                ),
+                (
+                    "apps/web/config/environments/production.rb",
+                    "config.active_storage.service = :local\n",
+                ),
+                (
+                    "apps/web/config/database.yml",
+                    "production:\n  adapter: <%= ENV.fetch('DB_ADAPTER', 'postgresql') %>\n",
+                ),
+                (
+                    "packages/media/photo.rb",
+                    "has_one_attached :file, service: :amazon\n",
+                ),
+            ],
+            &[],
+            &[
+                ("aws-sdk-s3", "S3", "storage", api),
+                ("aws-sdk-s3", "S3", "storage", web),
+                ("azure-storage-blob", "AzureStorage", "storage", api),
+                (
+                    "pg",
+                    "postgresql",
+                    "database",
+                    "apps/web/config/database.yml",
+                ),
+            ],
         );
-        assert!(scan_system_test_drivers(&types::ScanResults::default()).is_empty());
     }
 
     #[test]
@@ -1792,8 +1996,7 @@ config.active_storage.service = :amazon
         )
         .unwrap();
 
-        let adapters =
-            scan_database_adapters(&walk(tmp.path()), &adapters::AdapterOverrides::default());
+        let adapters = rails_config_gems(tmp.path(), &[]);
         // .yml takes precedence
         assert_eq!(adapters.get("mysql2").map(|s| s.as_str()), Some("mysql2"));
         assert!(!adapters.contains_key("pg"));

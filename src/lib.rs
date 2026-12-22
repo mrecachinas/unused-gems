@@ -9,6 +9,7 @@ pub mod lockfile;
 pub mod matcher;
 pub mod output;
 pub mod platforms;
+mod rails_config;
 pub mod scanner;
 pub mod scripts;
 pub mod types;
