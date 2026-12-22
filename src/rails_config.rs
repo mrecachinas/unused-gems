@@ -38,9 +38,9 @@ struct SettingsVisitor {
 
 impl Visit<'_> for SettingsVisitor {
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'_>) {
-        if let Some(path) = setting_path(node) {
+        if let Some(path) = setting_path(node, 2) {
             // A gem's railtie adds its own namespace: `config.lograge.enabled`.
-            if let [namespace, _, ..] = &path[..] {
+            if let [namespace, _] = &path[..] {
                 self.facts.push(RailsFact::Namespace(namespace.clone()));
             }
             let value = node
@@ -83,7 +83,8 @@ impl SettingsVisitor {
 /// through `Rails.application.config` or `Rails.configuration`. A local
 /// variable named `config` (`Devise.setup do |config|`) isn't Rails' own.
 /// `ActionMailer::Base.delivery_method = …` is the same as `config.action_mailer`.
-fn setting_path(node: &ruby_prism::CallNode<'_>) -> Option<Vec<String>> {
+/// Paths longer than `max_len` give `None`; every shorter part is a call of its own.
+fn setting_path(node: &ruby_prism::CallNode<'_>, max_len: usize) -> Option<Vec<String>> {
     let name = String::from_utf8_lossy(node.name().as_slice()).into_owned();
     let receiver = node.receiver();
     let is_root = match (name.as_str(), &receiver) {
@@ -99,7 +100,7 @@ fn setting_path(node: &ruby_prism::CallNode<'_>) -> Option<Vec<String>> {
     }
     let receiver = receiver?;
     let mut path = if let Some(call) = receiver.as_call_node() {
-        setting_path(&call)?
+        setting_path(&call, max_len.checked_sub(1)?)?
     } else {
         let constant = receiver.as_constant_path_node()?.location();
         match constant.as_slice() {

@@ -140,7 +140,16 @@ struct Cli {
     directory: String,
 }
 
+/// Prism and its visitors recurse on nested code, up to 10,000 levels, which
+/// overflows the default 2 MiB. Unused stack doesn't take up memory.
+const WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
 fn main() {
+    // Read when the first thread starts. The walker has no setting for it.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        std::env::set_var("RUST_MIN_STACK", WORKER_STACK_BYTES.to_string());
+    }
+
     let cli = Cli::parse();
 
     let dir = Path::new(&cli.directory)
