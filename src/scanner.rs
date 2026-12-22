@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use memchr::memmem;
@@ -88,6 +88,26 @@ const DEFAULT_SKIP_DIRS: &[&str] = &[
 ];
 
 const SKIP_DIRS_AT_ANY_DEPTH: &[&str] = &[".bundle", "node_modules", ".git"];
+
+/// Whether RubyGems created this directory: installed gems aren't application
+/// code when GEM_HOME is inside the project (`.gems`, direnv's `.direnv/ruby`).
+fn is_gem_home_dir(path: &Path, name: &str) -> bool {
+    const GEM_HOME_DIRS: &[&str] = &[
+        "bin",
+        "build_info",
+        "bundler",
+        "cache",
+        "doc",
+        "extensions",
+        "gems",
+        "plugins",
+        "specifications",
+    ];
+    GEM_HOME_DIRS.contains(&name)
+        && path
+            .parent()
+            .is_some_and(|home| home.join("gems").is_dir() && home.join("specifications").is_dir())
+}
 
 // ── Hand-rolled byte scanners (memchr + manual parsing) ──────────────────────
 
@@ -3034,27 +3054,39 @@ pub fn scan_source_tree_with_threads(
     cache: Arc<crate::cache::FileCache>,
     threads: Option<usize>,
 ) -> (ScanResults, Vec<CacheUpdate>) {
-    scan_source_tree_with_threads_and_explicit_skips(dir, skip_dirs, &[], cache, threads)
+    let options = WalkOptions {
+        skip_dirs,
+        threads,
+        ..WalkOptions::default()
+    };
+    scan_source_tree_with_options(dir, cache, &options)
 }
 
-pub fn scan_source_tree_with_threads_and_explicit_skips(
-    dir: &Path,
-    skip_dirs: &[&str],
-    explicit_skip_dirs: &[&str],
-    cache: Arc<crate::cache::FileCache>,
-    threads: Option<usize>,
-) -> (ScanResults, Vec<CacheUpdate>) {
-    scan_source_tree_with_path_gems(dir, skip_dirs, explicit_skip_dirs, cache, threads, &[])
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WalkOptions<'a> {
+    pub skip_dirs: &'a [&'a str],
+    /// The user's own skips, which apply at any depth.
+    pub explicit_skip_dirs: &'a [&'a str],
+    pub threads: Option<usize>,
+    /// Files inside a path gem are attributed to it.
+    pub gems: &'a [GemEntry],
+    /// Directories of the analyzed Gemfiles. Each has its own `bin/` scripts,
+    /// `tmp/`, `vendor/` and `.bundle/config`, like the scan root.
+    pub project_dirs: &'a [PathBuf],
 }
 
-pub fn scan_source_tree_with_path_gems(
+pub fn scan_source_tree_with_options(
     dir: &Path,
-    skip_dirs: &[&str],
-    explicit_skip_dirs: &[&str],
     cache: Arc<crate::cache::FileCache>,
-    threads: Option<usize>,
-    gems: &[GemEntry],
+    options: &WalkOptions<'_>,
 ) -> (ScanResults, Vec<CacheUpdate>) {
+    let WalkOptions {
+        skip_dirs,
+        explicit_skip_dirs,
+        threads,
+        gems,
+        project_dirs,
+    } = *options;
     let mut path_gems = Vec::new();
     if gems
         .iter()
@@ -3092,18 +3124,26 @@ pub fn scan_source_tree_with_path_gems(
         explicit_skip_dirs.iter().map(|s| s.to_string()).collect();
     // Entries with a path separator (`app/legacy`) match the directory's path
     // relative to the scan root rather than its name.
-    let mut path_skips: Vec<std::path::PathBuf> = skip_dirs
+    let mut path_skips: Vec<PathBuf> = skip_dirs
         .iter()
         .chain(explicit_skip_dirs)
         .filter(|skip| skip.contains('/') || skip.contains('\\'))
         .map(|skip| {
             let skip = skip.trim_end_matches(['/', '\\']);
             let skip = skip.strip_prefix("./").unwrap_or(skip);
-            std::path::PathBuf::from(skip)
+            PathBuf::from(skip)
         })
         .collect();
-    if let Some(bundle) = crate::introspect::configured_bundle_path(dir) {
-        let path = dir.join(bundle);
+    let nested_projects: Vec<PathBuf> = project_dirs
+        .iter()
+        .filter(|project| project.starts_with(dir) && *project != dir)
+        .cloned()
+        .collect();
+    for project in std::iter::once(dir).chain(nested_projects.iter().map(PathBuf::as_path)) {
+        let Some(bundle) = crate::introspect::configured_bundle_path(project) else {
+            continue;
+        };
+        let path = project.join(bundle);
         let resolved = path.canonicalize().ok();
         for bundle in std::iter::once(&path).chain(resolved.iter()) {
             if let Ok(rel) = bundle.strip_prefix(dir) {
@@ -3113,6 +3153,22 @@ pub fn scan_source_tree_with_path_gems(
             }
         }
     }
+    // Active Storage keeps uploads in `storage/ab/cd/<key>`.
+    let upload_dirs: Vec<PathBuf> = std::iter::once(dir)
+        .chain(nested_projects.iter().map(PathBuf::as_path))
+        .filter(|project| {
+            let config = project.join("config");
+            config.join("storage.yml").is_file() || config.join("storage.yml.erb").is_file()
+        })
+        .map(|project| project.join("storage"))
+        .collect();
+    // `apps/shop/`, as it starts the rule paths of the files inside.
+    let project_prefixes: Vec<String> = nested_projects
+        .iter()
+        .filter_map(|project| project.strip_prefix(dir).ok())
+        .map(|project| project.to_string_lossy().replace('\\', "/") + "/")
+        .collect();
+    let project_prefixes = &project_prefixes;
     let walk_root = dir.to_path_buf();
     let dir_str = dir.to_string_lossy().to_string();
     let use_cache = cache.is_enabled();
@@ -3154,11 +3210,30 @@ pub fn scan_source_tree_with_path_gems(
                 if is_vendor_bundle {
                     return false;
                 }
+                if entry.depth() > 1 && is_gem_home_dir(entry.path(), &name) {
+                    return false;
+                }
+                let is_key_prefix =
+                    name.len() == 2 && name.bytes().all(|b| b.is_ascii_alphanumeric());
+                if is_key_prefix
+                    && upload_dirs
+                        .iter()
+                        .any(|dir| entry.path().parent() == Some(dir.as_path()))
+                {
+                    return false;
+                }
                 let is_builtin = DEFAULT_SKIP_DIRS.contains(&name.as_ref());
                 let skip_at_any_depth = explicit_skip_set.contains(name.as_ref())
                     || !is_builtin
                     || SKIP_DIRS_AT_ANY_DEPTH.contains(&name.as_ref());
-                if skip_set.contains(name.as_ref()) && (entry.depth() == 1 || skip_at_any_depth) {
+                let in_project_root = || {
+                    let parent = entry.path().parent();
+                    entry.depth() == 1
+                        || nested_projects
+                            .iter()
+                            .any(|dir| parent == Some(dir.as_path()))
+                };
+                if skip_set.contains(name.as_ref()) && (skip_at_any_depth || in_project_root()) {
                     return false;
                 }
             }
@@ -3235,7 +3310,7 @@ pub fn scan_source_tree_with_path_gems(
             cache_puts: Arc::clone(&cache_puts),
             local_modules: HashMap::new(),
         };
-        let mut parent_owners = HashMap::<std::path::PathBuf, Vec<String>>::new();
+        let mut parent_owners = HashMap::<PathBuf, Vec<String>>::new();
         Box::new(move |result| {
             match result {
                 Err(err) => eprintln!("Warning: cannot walk source tree: {err}"),
@@ -3259,7 +3334,13 @@ pub fn scan_source_tree_with_path_gems(
                         } else {
                             Cow::Borrowed(rel_path_cow.as_ref())
                         };
-                        let script = crate::scripts::script_kind(&rule_path, &file_name);
+                        // Relative to the innermost project that holds the file.
+                        let project_path = project_prefixes
+                            .iter()
+                            .filter_map(|project| rule_path.strip_prefix(project.as_str()))
+                            .min_by_key(|path| path.len())
+                            .unwrap_or(&rule_path);
+                        let script = crate::scripts::script_kind(project_path, &file_name);
                         let is_script = script.is_some();
                         let owners = if (is_source || is_script) && !path_gems.is_empty() {
                             let parent = path.parent().unwrap_or(path);
@@ -3598,9 +3679,9 @@ const NON_SCRIPT_FILENAMES: &[&str] = &[
 
 /// Cheap name filter applied before opening an extensionless file to look for
 /// a Ruby shebang: skips dotfiles (`.keep`, `.gitkeep`), all-caps docs
-/// (`LICENSE`, `README`, `VERSION`) and well-known non-script names.
+/// (`LICENSE`, `README`, `VERSION`), storage keys and well-known non-script names.
 fn may_be_ruby_script_name(name: &[u8]) -> bool {
-    if name.is_empty() || name[0] == b'.' {
+    if name.is_empty() || name[0] == b'.' || is_storage_key(name) {
         return false;
     }
     let all_caps = name
@@ -3610,6 +3691,22 @@ fn may_be_ruby_script_name(name: &[u8]) -> bool {
         return false;
     }
     !NON_SCRIPT_FILENAMES.iter().any(|f| f.as_bytes() == name)
+}
+
+/// Digests, random keys and UUIDs that name uploads, caches and git objects.
+/// Projects can hold many thousands of them.
+fn is_storage_key(name: &[u8]) -> bool {
+    let digits = name.iter().filter(|b| b.is_ascii_digit()).count();
+    let is_key = name.len() >= 24
+        && name
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let is_uuid = name.len() == 36
+        && name.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    digits >= 3 && (is_key || is_uuid)
 }
 
 // (FileContent enum removed — plain read() is faster for single sequential reads)
@@ -5293,6 +5390,15 @@ require 'real_regex'
         assert!(may_be_ruby_script_name(b"console"));
         assert!(!may_be_ruby_script_name(b".keep"));
         assert!(!may_be_ruby_script_name(b"CHANGELOG"));
+        assert!(may_be_ruby_script_name(b"backfill-2024-01-05-orders"));
+        assert!(may_be_ruby_script_name(b"regeneratethumbnailcache"));
+        for key in [
+            "8w3k0vy2tq7ljx1zc5nd9m4rgb6h",
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            "123e4567-e89b-12d3-a456-426614174000",
+        ] {
+            assert!(!may_be_ruby_script_name(key.as_bytes()), "{key}");
+        }
     }
 
     #[test]
@@ -5468,19 +5574,51 @@ require 'data_only'
     }
 
     #[test]
+    fn installed_gems_and_uploads_inside_the_project_are_not_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, name) in [
+            (".gems/gems/foo-1.0.0/lib/foo.rb", "hidden"),
+            (".gems/bundler/gems/bar-abc1234/lib/bar.rb", "hidden"),
+            (".gems/specifications/foo-1.0.0.gemspec", "hidden"),
+            (".direnv/ruby/gems/foo-1.0.0/lib/foo.rb", "hidden"),
+            (".direnv/ruby/specifications/foo-1.0.0.gemspec", "hidden"),
+            ("config/storage.yml", ""),
+            ("storage/xt/ap/upload.rb", "hidden"),
+            ("storage/seeds/load.rb", "storage_code"),
+            ("lib/storage/s3/client.rb", "nested_storage_code"),
+            ("engines/gems/local.rb", "gems_without_specifications"),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("require '{name}'\n")).unwrap();
+        }
+        let cache = Arc::new(crate::cache::FileCache::disabled());
+        let (results, _) = scan_source_tree(dir.path(), &default_skip_dirs(), cache);
+        let mut requires: Vec<_> = results.requires.into_keys().collect();
+        requires.sort();
+        assert_eq!(
+            requires,
+            [
+                "gems_without_specifications",
+                "nested_storage_code",
+                "storage_code"
+            ]
+        );
+    }
+
+    #[test]
     fn explicit_skip_still_applies_to_nested_builtin_name() {
         let dir = tempfile::tempdir().unwrap();
         let vendor = dir.path().join("engines/foo/vendor");
         std::fs::create_dir_all(&vendor).unwrap();
         std::fs::write(vendor.join("gem.rb"), "require 'hidden'\n").unwrap();
         let cache = std::sync::Arc::new(crate::cache::FileCache::disabled());
-        let (results, _) = scan_source_tree_with_threads_and_explicit_skips(
-            dir.path(),
-            &default_skip_dirs(),
-            &["vendor"],
-            cache,
-            None,
-        );
+        let options = WalkOptions {
+            skip_dirs: &default_skip_dirs(),
+            explicit_skip_dirs: &["vendor"],
+            ..WalkOptions::default()
+        };
+        let (results, _) = scan_source_tree_with_options(dir.path(), cache, &options);
         assert!(!results.requires.contains_key("hidden"));
     }
 
@@ -5495,13 +5633,12 @@ require 'data_only'
         }
         let cache = Arc::new(crate::cache::FileCache::disabled());
         for skip in ["app/legacy", "./app/legacy/"] {
-            let (results, _) = scan_source_tree_with_threads_and_explicit_skips(
-                dir.path(),
-                &[skip],
-                &[skip],
-                cache.clone(),
-                None,
-            );
+            let options = WalkOptions {
+                skip_dirs: &[skip],
+                explicit_skip_dirs: &[skip],
+                ..WalkOptions::default()
+            };
+            let (results, _) = scan_source_tree_with_options(dir.path(), cache.clone(), &options);
             assert!(!results.requires.contains_key("app_legacy"), "{skip}");
             assert!(results.requires.contains_key("app_legacy_v2"), "{skip}");
             assert!(results.requires.contains_key("lib_app_legacy"), "{skip}");
@@ -5611,18 +5748,18 @@ require 'data_only'
         cache.save();
 
         let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
-        let (warm, updates) =
-            scan_source_tree_with_path_gems(dir.path(), &[], &[], cache, None, &gems);
+        let options = WalkOptions {
+            gems: &gems,
+            ..WalkOptions::default()
+        };
+        let (warm, updates) = scan_source_tree_with_options(dir.path(), cache, &options);
         assert!(updates.is_empty());
         let rel_path = gem_file.strip_prefix(dir.path()).unwrap().to_string_lossy();
         assert!(warm.file_is_owned_by(&rel_path, "foopath"));
-        let (cold, _) = scan_source_tree_with_path_gems(
+        let (cold, _) = scan_source_tree_with_options(
             dir.path(),
-            &[],
-            &[],
             Arc::new(crate::cache::FileCache::disabled()),
-            None,
-            &gems,
+            &options,
         );
         assert_eq!(warm.file_owners, cold.file_owners);
         assert_eq!(warm.requires, cold.requires);
