@@ -2,6 +2,7 @@
 
 import argparse
 import os
+from hashlib import md5
 from pathlib import Path
 import re
 from statistics import median
@@ -34,6 +35,7 @@ def workloads(root, binary, env):
     yield "cache-fill", path, [], "cache_save"
     yield "text-warm", path, [], "scan_source_tree"
     yield "json-warm", path, ["-o", "json"], "output"
+    yield "verbose-warm", path, ["-v"], "output"
     baseline = root / "baseline.json"
     with baseline.open("wb") as out:
         subprocess.run([binary, "-q", "--no-cache", "-o", "json", path],
@@ -50,6 +52,26 @@ def workloads(root, binary, env):
     for i in range(32):
         (path / "bin" / f"task{i}").write_bytes(b"#" + b" " * (1024**2 - 2) + b"\n")
     yield "scripts-32MiB", path, ["--no-cache"], "scan_source_tree"
+    for script in (path / "bin").iterdir():
+        script.unlink()
+    with (path / "bin/tool").open("wb") as binary_file:
+        binary_file.truncate(64 * 1024**2)
+    yield "binary-64MiB", path, ["--no-cache"], "scan_source_tree"
+
+    path = project("uploads")
+    (path / "config").mkdir()
+    (path / "config/storage.yml").write_text("local:\n  service: Disk\n")
+    for i in range(4000):
+        key = md5(str(i).encode()).hexdigest()[:28]
+        upload = path / "storage" / key[:2] / key[2:4] / key
+        upload.parent.mkdir(parents=True, exist_ok=True)
+        upload.write_bytes(b"\x89PNG")
+    yield "uploads-warm", path, [], "scan_source_tree"
+
+    path = project("native")
+    (path / "Gemfile.lock").write_text(
+        "GEM\n  specs:\n    widget (1.0.0-x86_64-linux)\n")
+    yield "native-lock", path, ["--no-cache"], None
 
     path = project("prefixes", "".join(
         f'gem "tool{i}", require: "extras/entry{i}"\n' for i in range(8000)))
@@ -87,6 +109,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="+", type=Path)
     parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--jobs", type=int, help="threads, instead of each binary's default")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -96,7 +119,8 @@ def main():
         print("case,binary,wall_ms,peak_MiB,parse_ms,stage,stage_ms")
         for name, path, opts, stage in workloads(Path(tmp), args.binaries[0], env):
             for binary in args.binaries:
-                cmd = [binary, "-q", "-j", "4", "--fail-on", "none", *opts, path]
+                jobs = ["-j", str(args.jobs)] if args.jobs else []
+                cmd = [binary, "-q", *jobs, "--fail-on", "none", *opts, path]
                 (path / ".unused_gems_cache").unlink(missing_ok=True)
                 measure(cmd, env, stage)
                 samples = []

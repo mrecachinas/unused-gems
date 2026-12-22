@@ -87,7 +87,7 @@ unused-gems --gemfile a/Gemfile --gemfile b/Gemfile   # monorepo: several Gemfil
 | `-o, --output <FORMAT>` | `text` (default), `json` or `github` |
 | `-v, --verbose` | Show evidence, require paths and transitive dependency counts |
 | `-q, --quiet` | Suppress progress messages |
-| `-j, --jobs <N>` | Scanner threads (overrides the default walker cap of 4) |
+| `-j, --jobs <N>` | Scanner threads (overrides the default walker cap of 6) |
 | `--gemfile <PATH>` | Gemfile to analyze; repeat for monorepos (default: `Gemfile`, then `gems.rb`) |
 | `--ignore-file <PATH>` | Config file (default: `.unused_gems.yml`, relative to the scanned dir) |
 | `--skip-dirs <DIRS>` | Extra directory names or root-relative paths to skip |

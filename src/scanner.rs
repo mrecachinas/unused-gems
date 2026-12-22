@@ -2979,11 +2979,10 @@ pub type CacheUpdate = crate::cache::CacheUpdate;
 
 type ScriptFileList = Vec<(String, Vec<String>)>;
 
-/// Default walker thread count. Conservative cap of 4 chosen because raising
-/// it globally regresses warm-cache and large generated-source workloads even
-/// though it helps large cold scans (see issue #13).
+/// Default walker thread count. More than six workers mostly wait for each
+/// other in the kernel while they list directories.
 pub fn default_walker_threads() -> usize {
-    rayon::current_num_threads().clamp(1, 4)
+    rayon::current_num_threads().clamp(1, 6)
 }
 
 /// Public entry point using the default (capped) walker thread count.
@@ -2996,10 +2995,10 @@ pub fn scan_source_tree(
     scan_source_tree_with_threads(dir, skip_dirs, cache, None)
 }
 
-/// Scan with an explicit walker thread count. `None` uses the conservative
-/// default cap; `Some(n)` overrides it (clamped to at least 1). Intended for
-/// CLI `--jobs`, tests, and thread-sweep benchmarks so callers can vary the
-/// walker fan-out without mutating a global thread pool.
+/// Scan with an explicit walker thread count. `None` uses the default cap;
+/// `Some(n)` overrides it (clamped to at least 1). Intended for CLI `--jobs`,
+/// tests, and thread-sweep benchmarks so callers can vary the walker fan-out
+/// without mutating a global thread pool.
 pub fn scan_source_tree_with_threads(
     dir: &Path,
     skip_dirs: &[&str],
@@ -5779,9 +5778,9 @@ require 'data_only'
     }
 
     #[test]
-    fn default_walker_threads_is_capped_at_four() {
+    fn default_walker_threads_is_capped_at_six() {
         assert!(default_walker_threads() >= 1);
-        assert!(default_walker_threads() <= 4);
+        assert!(default_walker_threads() <= 6);
     }
 
     #[test]

@@ -85,8 +85,8 @@ struct Cli {
     output: String,
 
     /// Number of parallel scanning threads. When set, this also overrides the
-    /// scanner's conservative walker thread cap (default 4) — useful for large
-    /// cold scans on many-core machines. Leave unset to keep the default cap.
+    /// scanner's walker thread cap (default 6), which can help large cold scans
+    /// on many-core machines.
     #[arg(short, long)]
     jobs: Option<NonZeroUsize>,
 
@@ -188,7 +188,7 @@ fn main() {
     // `par_iter`/`rayon::join` work throughout the pipeline. The walker's
     // thread count is plumbed explicitly below via `scan_source_tree_with_threads`
     // so an explicit `--jobs` actually raises the walker fan-out past the
-    // conservative default cap of 4.
+    // default cap of 6.
     if let Some(jobs) = cli.jobs.map(NonZeroUsize::get) {
         rayon::ThreadPoolBuilder::new()
             .num_threads(jobs)
@@ -414,7 +414,6 @@ fn main() {
         synthesize_bundler_groups(&gems, &cli.rails_env, &mut scan_results.bundler_groups);
     }
 
-    // 2b+3. Script scanning || resolve require paths (concurrent)
     // Unrelated installed gems own nothing in a locked bundle.
     let bundled: Vec<&String> = if lockfile.dependencies().is_empty() {
         registry.names().collect()
@@ -423,6 +422,8 @@ fn main() {
     };
     let namespace_claims = introspect::NamespaceClaims::build(&gem_names, bundled)
         .with_dependencies(&gem_names, lockfile.dependencies());
+
+    // 3. Script scanning || resolve require paths (concurrent)
     let (script_refs, _) = timed!(
         "scripts+resolve",
         rayon::join(

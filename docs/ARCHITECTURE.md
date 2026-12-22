@@ -294,7 +294,7 @@ With only `sentry-rails` in the Gemfile, `Sentry.init` refers to `sentry-ruby`, 
 
 ### Walking
 
-- Parallel walk via the `ignore` crate; generated sources are scanned even when gitignored.
+- Parallel walk via the `ignore` crate, with up to six workers unless `--jobs` says otherwise. Listing directories dominates warm runs, and more workers mostly wait for each other in the kernel. Generated sources are scanned even when gitignored.
 - Symlinks are followed; loops are skipped.
 - `vendor`, `tmp`, `log`, `coverage`, `pkg` and `doc` are skipped at the top of the scan root and of each analyzed Gemfile's directory; `.git`, `.bundle`, `node_modules` and `vendor/bundle` anywhere.
 - `--skip-dirs` entries match directory names, or root-relative paths when they contain a separator (`app/legacy`). This includes Rails configuration. Unreadable sources are reported on stderr.
@@ -434,7 +434,7 @@ cargo build --locked --release
 python3 benches/compare.py --runs 7 target/unused-gems-before target/release/unused-gems
 ```
 
-The CSV reports median elapsed milliseconds (including process startup), peak resident memory in MiB, Gemfile parsing time and one workload-specific stage. Both binaries use the same generated files, four workers and one untimed warm-up per workload. `text-cold` bypasses the application cache, not the OS filesystem cache. `cache-fill` starts with no cache file on every run. Warm cases prime a separate cache for each binary. Fixtures include 80,000 constant references, distinct Ruby append operands, a large JSON baseline, script-heavy directories, shared require prefixes and two Gemfiles locking different versions of 100 gems.
+The CSV reports median elapsed milliseconds (including process startup), peak resident memory in MiB, Gemfile parsing time and one workload-specific stage. Both binaries use the same generated files, their own default number of workers (`--jobs` sets one for both) and one untimed warm-up per workload. `text-cold` bypasses the application cache, not the OS filesystem cache. `cache-fill` starts with no cache file on every run. Warm cases prime a separate cache for each binary. Fixtures include 80,000 constant references, distinct Ruby append operands, a large JSON baseline, script-heavy directories, a 64 MiB binary in `bin/`, 4,000 uploads without an extension, a platform-specific lockfile, shared require prefixes and two Gemfiles locking different versions of 100 gems.
 
 ### Reference comparison
 
