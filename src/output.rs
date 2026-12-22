@@ -1,8 +1,22 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use crate::lockfile::count_transitive_deps;
 use crate::types::{Evidence, GemResult, GemStatus};
+
+/// Write a report to stdout through one buffer instead of a system call per
+/// line. A reader that stops early (`unused-gems -v | head`) is not an error.
+pub(crate) fn print_report(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
+    let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+    match write(&mut out).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            eprintln!("Error: cannot write output: {error}");
+            std::process::exit(2);
+        }
+        _ => {}
+    }
+}
 
 struct Categories<'a> {
     unused: Vec<(&'a str, &'a GemResult)>,
@@ -46,11 +60,20 @@ pub fn print_results_text(
     lock_deps: &HashMap<String, Vec<String>>,
 ) -> usize {
     let cats = categorize(results);
-    let total = results.len();
+    print_report(|out| write_text(out, &cats, results.len(), verbose, lock_deps));
+    cats.unused.len()
+}
 
+fn write_text(
+    out: &mut dyn Write,
+    cats: &Categories<'_>,
+    total: usize,
+    verbose: bool,
+    lock_deps: &HashMap<String, Vec<String>>,
+) -> io::Result<()> {
     if !cats.unused.is_empty() {
-        println!("❌ Unused ({})", cats.unused.len());
-        println!();
+        writeln!(out, "❌ Unused ({})", cats.unused.len())?;
+        writeln!(out)?;
         for (name, info) in &cats.unused {
             let transitive = if !lock_deps.is_empty() {
                 format!(
@@ -60,76 +83,104 @@ pub fn print_results_text(
             } else {
                 String::new()
             };
-            println!("  {}  ({}){}", name, info.gem.groups.join(", "), transitive);
+            writeln!(
+                out,
+                "  {}  ({}){}",
+                name,
+                info.gem.groups.join(", "),
+                transitive
+            )?;
             if verbose {
-                println!("    require paths: {}", info.gem.require_paths.join(", "));
-                println!();
+                writeln!(
+                    out,
+                    "    require paths: {}",
+                    info.gem.require_paths.join(", ")
+                )?;
+                writeln!(out)?;
             }
         }
-        println!();
+        writeln!(out)?;
     }
 
     if !cats.bundler_required.is_empty() {
-        println!("⚠️  Bundler.require only ({})", cats.bundler_required.len());
-        println!();
+        writeln!(
+            out,
+            "⚠️  Bundler.require only ({})",
+            cats.bundler_required.len()
+        )?;
+        writeln!(out)?;
         for (name, info) in &cats.bundler_required {
-            println!("  {}  ({})", name, info.gem.groups.join(", "));
+            writeln!(out, "  {}  ({})", name, info.gem.groups.join(", "))?;
             if verbose {
-                println!("    require paths: {}", info.gem.require_paths.join(", "));
-                println!();
+                writeln!(
+                    out,
+                    "    require paths: {}",
+                    info.gem.require_paths.join(", ")
+                )?;
+                writeln!(out)?;
             }
         }
-        println!();
+        writeln!(out)?;
     }
 
     if !cats.platform_excluded.is_empty() {
-        println!("ℹ️  Platform-excluded ({})", cats.platform_excluded.len());
-        println!();
+        writeln!(
+            out,
+            "ℹ️  Platform-excluded ({})",
+            cats.platform_excluded.len()
+        )?;
+        writeln!(out)?;
         let names: Vec<&str> = cats.platform_excluded.iter().map(|(n, _)| *n).collect();
-        println!("  {}", names.join(", "));
-        println!();
+        writeln!(out, "  {}", names.join(", "))?;
+        writeln!(out)?;
     }
 
     if !cats.ignored.is_empty() {
-        println!("🔇 Ignored via ignore file ({})", cats.ignored.len());
-        println!();
+        writeln!(out, "🔇 Ignored via ignore file ({})", cats.ignored.len())?;
+        writeln!(out)?;
         let names: Vec<&str> = cats.ignored.iter().map(|(n, _)| *n).collect();
-        println!("  {}", names.join(", "));
-        println!();
+        writeln!(out, "  {}", names.join(", "))?;
+        writeln!(out)?;
     }
 
     if !cats.used.is_empty() {
-        println!("✅ Used ({})", cats.used.len());
-        println!();
+        writeln!(out, "✅ Used ({})", cats.used.len())?;
+        writeln!(out)?;
         if verbose {
             for (name, info) in &cats.used {
-                println!("  {}  ({})", name, info.gem.groups.join(", "));
+                writeln!(out, "  {}  ({})", name, info.gem.groups.join(", "))?;
                 for ev in &info.evidence {
                     match ev {
                         Evidence::Require { path, file } => {
-                            println!("    → require '{}' in {}", path, file)
+                            writeln!(out, "    → require '{}' in {}", path, file)?
                         }
                         Evidence::Module {
                             name: mod_name,
                             file,
-                        } => println!("    → {} in {}", mod_name, file),
-                        Evidence::Script { file } => println!("    → script ref in {}", file),
-                        Evidence::BundlerRequire => println!("    → Bundler.require"),
+                        } => writeln!(out, "    → {} in {}", mod_name, file)?,
+                        Evidence::Script { file } => writeln!(out, "    → script ref in {}", file)?,
+                        Evidence::BundlerRequire => writeln!(out, "    → Bundler.require")?,
                         Evidence::DatabaseAdapter {
                             adapter,
                             kind,
                             source,
-                        } => println!("    → {}: {} in {}", adapter_label(kind), adapter, source),
+                        } => writeln!(
+                            out,
+                            "    → {}: {} in {}",
+                            adapter_label(kind),
+                            adapter,
+                            source
+                        )?,
                     }
                 }
-                println!();
+                writeln!(out)?;
             }
         } else {
             let names: Vec<&str> = cats.used.iter().map(|(n, _)| *n).collect();
             for row in format_name_grid(&names, terminal_width()) {
-                println!("{}", row);
+                writeln!(out, "{}", row)?;
             }
-            println!();
+            writeln!(out)?;
         }
     }
 
@@ -150,16 +201,17 @@ pub fn print_results_text(
             format!(", {}", parts.join(", "))
         }
     };
-    println!(
+    writeln!(
+        out,
         "{} gems: {} used, {} unused, {} bundler.require{}",
         total,
         cats.used.len(),
         cats.unused.len(),
         cats.bundler_required.len(),
         extra,
-    );
+    )?;
 
-    cats.unused.len()
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -174,6 +226,13 @@ struct JsonGemRecord<'a> {
     evidence: &'a [Evidence],
     #[serde(skip_serializing_if = "Option::is_none")]
     transitive_dep_count: Option<usize>,
+}
+
+pub(crate) fn print_json(value: &impl serde::Serialize) {
+    print_report(|out| {
+        serde_json::to_writer_pretty(&mut *out, value)?;
+        writeln!(out)
+    });
 }
 
 pub fn print_results_json(
@@ -209,20 +268,10 @@ pub fn print_results_json(
         schema_version: &'static str,
         results: Vec<JsonGemRecord<'a>>,
     }
-    use std::io::Write;
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    let envelope = Envelope {
+    print_json(&Envelope {
         schema_version: "1",
         results: records,
-    };
-    let written = serde_json::to_writer_pretty(&mut out, &envelope)
-        .map_err(std::io::Error::from)
-        .and_then(|()| writeln!(out))
-        .and_then(|()| out.flush());
-    if let Err(error) = written {
-        eprintln!("Error: cannot write JSON output: {error}");
-        std::process::exit(2);
-    }
+    });
 
     results
         .values()
@@ -235,7 +284,7 @@ pub fn print_results_sarif(
     dir: &Path,
     _lock_deps: &HashMap<String, Vec<String>>,
 ) -> usize {
-    let line_nums = gemfile_line_numbers(dir);
+    let locations = Locations::new(dir);
     let mut sarif_results = Vec::new();
     let mut sorted: Vec<(&String, &GemResult)> = results.iter().collect();
     sorted.sort_by_key(|(n, _)| n.as_str());
@@ -244,7 +293,7 @@ pub fn print_results_sarif(
         if info.status != GemStatus::Unused {
             continue;
         }
-        let (file, line) = gem_location(Some(info), name, dir, &line_nums);
+        let (file, line) = locations.of(Some(info), name);
         let mut physical = serde_json::json!({ "artifactLocation": { "uri": file } });
         if let Some(line) = line {
             physical["region"] = serde_json::json!({ "startLine": line });
@@ -277,7 +326,7 @@ pub fn print_results_sarif(
         }]
     });
 
-    println!("{}", serde_json::to_string_pretty(&sarif).unwrap());
+    print_json(&sarif);
 
     sorted
         .iter()
@@ -290,9 +339,20 @@ pub fn print_results_github(
     dir: &Path,
     lock_deps: &HashMap<String, Vec<String>>,
 ) -> usize {
-    let line_nums = gemfile_line_numbers(dir);
-    let mut unused_count = 0;
+    print_report(|out| write_github(out, results, dir, lock_deps));
+    results
+        .values()
+        .filter(|info| info.status == GemStatus::Unused)
+        .count()
+}
 
+fn write_github(
+    out: &mut dyn Write,
+    results: &HashMap<String, GemResult>,
+    dir: &Path,
+    lock_deps: &HashMap<String, Vec<String>>,
+) -> io::Result<()> {
+    let locations = Locations::new(dir);
     let mut entries: Vec<(&str, &GemResult)> =
         results.iter().map(|(n, r)| (n.as_str(), r)).collect();
     entries.sort_by_key(|(n, _)| *n);
@@ -305,7 +365,7 @@ pub fn print_results_github(
             continue;
         }
 
-        let location = annotation_location(&gem_location(Some(info), name, dir, &line_nums));
+        let location = annotation_location(&locations.of(Some(info), name));
 
         let level = if info.status == GemStatus::Unused {
             "warning"
@@ -347,13 +407,9 @@ pub fn print_results_github(
             _ => continue,
         };
 
-        println!("::{} {}::{}", level, location, escape_data(&msg));
-        if info.status == GemStatus::Unused {
-            unused_count += 1;
-        }
+        writeln!(out, "::{} {}::{}", level, location, escape_data(&msg))?;
     }
-
-    unused_count
+    Ok(())
 }
 
 fn adapter_label(kind: &str) -> &'static str {
@@ -433,29 +489,43 @@ fn summarize_evidence(evidence: &[Evidence]) -> String {
     parts.join(", ")
 }
 
-/// Where a gem is declared, relative to `dir`: its first declaration's recorded
-/// file:line (Gemfile, gems.rb, eval_gemfile, gemspec), else the root Gemfile line.
-pub(crate) fn gem_location(
-    info: Option<&GemResult>,
-    name: &str,
-    dir: &Path,
-    line_nums: &HashMap<String, usize>,
-) -> (String, Option<usize>) {
-    let declared = info.and_then(|info| {
-        info.gem
-            .declarations
-            .iter()
-            .find_map(|d| Some((d.file.as_ref()?, d.line?)))
-    });
-    match declared {
-        Some((file, line)) => (
-            file.strip_prefix(dir)
-                .unwrap_or(file)
-                .to_string_lossy()
-                .replace('\\', "/"),
-            Some(line),
-        ),
-        None => ("Gemfile".to_string(), line_nums.get(name).copied()),
+/// Resolves where gems are declared for annotations and SARIF, whose consumers
+/// expect paths relative to the repository, not to the scanned directory.
+pub(crate) struct Locations<'a> {
+    dir: &'a Path,
+    base: PathBuf,
+    /// Lines of the root Gemfile, for gems without a recorded declaration.
+    lines: HashMap<String, usize>,
+}
+
+impl<'a> Locations<'a> {
+    pub(crate) fn new(dir: &'a Path) -> Self {
+        let base = dir
+            .ancestors()
+            .find(|ancestor| ancestor.join(".git").exists())
+            .unwrap_or(dir);
+        Locations {
+            dir,
+            base: base.to_path_buf(),
+            lines: gemfile_line_numbers(dir),
+        }
+    }
+
+    /// A gem's first declaration (Gemfile, gems.rb, eval_gemfile, gemspec),
+    /// else its line in the root Gemfile.
+    pub(crate) fn of(&self, info: Option<&GemResult>, name: &str) -> (String, Option<usize>) {
+        let declared = info.and_then(|info| {
+            info.gem
+                .declarations
+                .iter()
+                .find_map(|d| Some((d.file.clone()?, d.line?)))
+        });
+        let (file, line) = match declared {
+            Some((file, line)) => (file, Some(line)),
+            None => (self.dir.join("Gemfile"), self.lines.get(name).copied()),
+        };
+        let file = file.strip_prefix(&self.base).unwrap_or(&file);
+        (file.to_string_lossy().replace('\\', "/"), line)
     }
 }
 
@@ -467,7 +537,7 @@ pub(crate) fn annotation_location((file, line): &(String, Option<usize>)) -> Str
     }
 }
 
-pub(crate) fn gemfile_line_numbers(dir: &Path) -> HashMap<String, usize> {
+fn gemfile_line_numbers(dir: &Path) -> HashMap<String, usize> {
     let gemfile_path = dir.join("Gemfile");
     let content = match std::fs::read_to_string(gemfile_path) {
         Ok(c) => c,
@@ -508,10 +578,9 @@ mod tests {
     fn gem_location_prefers_recorded_declaration_file() {
         let dir = tempfile::tempdir().unwrap();
         let (name, mut result) = make_result("nokogiri", GemStatus::Unused, &["default"]);
-        let mut line_nums = HashMap::new();
-        line_nums.insert(name.clone(), 3);
+        std::fs::write(dir.path().join("Gemfile"), "\n\ngem 'nokogiri'\n").unwrap();
         assert_eq!(
-            gem_location(Some(&result), &name, dir.path(), &line_nums),
+            Locations::new(dir.path()).of(Some(&result), &name),
             ("Gemfile".to_string(), Some(3))
         );
         result.gem.declarations.push(crate::types::GemDeclaration {
@@ -524,12 +593,27 @@ mod tests {
             file: Some(dir.path().join("gems.rb")),
             line: Some(7),
         });
-        let location = gem_location(Some(&result), &name, dir.path(), &line_nums);
+        let location = Locations::new(dir.path()).of(Some(&result), &name);
         assert_eq!(location, ("gems.rb".to_string(), Some(7)));
         assert_eq!(annotation_location(&location), "file=gems.rb,line=7");
         assert_eq!(
             annotation_location(&("a,b:c".to_string(), None)),
             "file=a%2Cb%3Ac"
+        );
+    }
+
+    #[test]
+    fn locations_are_relative_to_the_repository_root() {
+        let repo = tempfile::tempdir().unwrap();
+        let app = repo.path().join("services/api");
+        std::fs::create_dir_all(&app).unwrap();
+        // A worktree's `.git` is a file.
+        std::fs::write(repo.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::write(app.join("Gemfile"), "gem 'oj'\n").unwrap();
+        let (name, result) = make_result("oj", GemStatus::Unused, &["default"]);
+        assert_eq!(
+            Locations::new(&app).of(Some(&result), &name),
+            ("services/api/Gemfile".to_string(), Some(1))
         );
     }
 

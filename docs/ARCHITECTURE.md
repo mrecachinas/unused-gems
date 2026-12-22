@@ -356,6 +356,8 @@ flowchart LR
     D --> DT["newly_unused · no_longer_unused ·<br/>status_changed · added · removed"]
 ```
 
+GitHub annotations and SARIF point at the line that declares the gem. Their paths are relative to the repository root (the nearest directory with a `.git`), so scanning `services/api` annotates `services/api/Gemfile`. Paths in JSON evidence stay relative to the scanned directory.
+
 JSON diff output has this shape:
 
 ```json
@@ -376,7 +378,7 @@ JSON diff output has this shape:
 
 ## Error handling
 
-There are no custom error types. Missing gems, bad caches and malformed config are reported with `eprintln!` and skipped. Only fatal input errors (bad arguments, invalid directory, missing/invalid Gemfile, invalid `--diff` baseline) exit `2`.
+There are no custom error types. Missing gems, bad caches and malformed config are reported with `eprintln!` and skipped. Only fatal input errors (bad arguments, invalid directory, missing/invalid Gemfile, invalid `--diff` baseline) and failed writes exit `2`. A closed pipe (`unused-gems -v | head`) ends the report quietly.
 
 ## Performance
 
@@ -385,7 +387,7 @@ There are no custom error types. Missing gems, bad caches and malformed config a
 - **rayon** for concurrent stages (`rayon::join`) and per-gem work (`par_iter`).
 - **Lazy introspection**: module discovery and vendor/cache listing run only for still-unresolved gems.
 - **Shared paths**: each file's constant references share one `Arc<str>` through matching.
-- **Output-aware matching**: JSON and verbose text collect full evidence. Other modes can stop at the first matching external reference. JSON records borrow the results and stream to buffered stdout. Diff baselines skip evidence while deserializing.
+- **Output-aware matching**: JSON and verbose text collect full evidence. Other modes can stop at the first matching external reference. Every format writes through one stdout buffer, and JSON records borrow the results. Diff baselines skip evidence while deserializing.
 
 The benchmark suite in `benches/` covers cold and warm end-to-end runs, source-tree scaling, comment/heredoc-heavy Ruby and gitignored generated sources:
 
@@ -446,5 +448,6 @@ cargo test --test accuracy           # end-to-end fixtures
 | `tests/accuracy.rs` | End-to-end fixtures in `tests/accuracy_fixtures/` (see its README) |
 | `tests/gemfile_semantics.rs` | Bundler-compatible Gemfile behavior |
 | `tests/script_formats.rs` | Script and CI format detection |
+| `tests/cli.rs` | Command line behavior: closed pipes, monorepos |
 | `tests/benchmark_path.rs` | Benchmark binary path resolution |
 | Unit tests | Edge cases per module: inline comments, heredocs, YAML comments, group handling, gemspec detection |
