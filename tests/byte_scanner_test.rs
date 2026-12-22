@@ -70,8 +70,8 @@ fn regex_bundler(input: &str) -> (Vec<String>, bool) {
     (groups, all)
 }
 
-fn sorted(values: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut values: Vec<_> = values.into_iter().collect();
+fn sorted(values: impl IntoIterator<Item = impl ToString>) -> Vec<String> {
+    let mut values: Vec<_> = values.into_iter().map(|value| value.to_string()).collect();
     values.sort();
     values.dedup();
     values

@@ -68,6 +68,7 @@ All modules live flat under `src/` and are function-based (no traits). They are 
 | `known.rs` | Curated require paths and module names for gems that heuristics get wrong; gems that Ruby ships |
 | `dependencies.rs` | Which undeclared dependencies prove that a declared gem is needed |
 | `scanner.rs` | Parallel directory walk and hand-rolled byte scanners for Ruby, ERB, Haml, Slim, YAML |
+| `file_index.rs` | `FileIndex`: which files use a required path or constant |
 | `cache.rs` | Bincode per-file scan cache (`.unused_gems_cache`) |
 | `scripts.rs` | Gem executables in Rake, shell, Make, Docker, Procfile, CI YAML, Lefthook and mise tasks |
 | `rails_config.rs` | Settings in `config/application.rb`, environments and initializers that name a gem |
@@ -83,7 +84,7 @@ flowchart LR
     lockfile --> gemfile & platforms
     introspect --> known & lockfile
     dependencies --> introspect & known
-    scanner --> cache & scripts & rails_config
+    scanner --> cache & scripts & rails_config & file_index
     scripts --> introspect & lockfile
     ignore --> adapters
     diff --> output
@@ -117,8 +118,8 @@ classDiagram
         line
     }
     class ScanResults {
-        requires
-        modules
+        requires: FileIndex
+        modules: FileIndex
         bundler_groups
         bundler_require_all
         script_files
@@ -325,7 +326,7 @@ flowchart LR
     UP --> SAVE["save: prune unvisited entries,<br/>write temp file + rename"]
 ```
 
-Cache entries hold requires, constants, Bundler groups and Rails facts (settings, attachment services and test drivers). Validation uses change time and size on Unix, modification time, size and a content fingerprint elsewhere. Workers borrow immutable entries and mark visits with an atomic flag. Bump `CACHE_VERSION` in `cache.rs` whenever entry contents change. Collect new per-file facts in `scan_file_bytes_with` and expose them through `FileResult`/`ScanResults`. The walker also collects Rails YAML and script command words on each run; raw configuration and script bodies are not persisted in the cache.
+Cache entries hold requires, constants, Bundler groups and Rails facts (settings, attachment services and test drivers). Each required path and constant is stored once, and entries refer to it by position; names that no entry uses any more are dropped on save. Validation uses change time and size on Unix, modification time, size and a content fingerprint elsewhere. Workers borrow immutable entries and mark visits with an atomic flag. Bump `CACHE_VERSION` in `cache.rs` whenever entry contents change. Collect new per-file facts in `scan_file_bytes_with` and expose them through `FileResult`/`ScanResults`. The walker also collects Rails YAML and script command words on each run; raw configuration and script bodies are not persisted in the cache.
 
 ## Script and CI detection
 
@@ -410,7 +411,7 @@ There are no custom error types. Missing gems, bad caches and malformed config a
 - **SIMD byte scanners** (`memchr`) instead of regex in hot paths; allocation-free extension and comment checks.
 - **rayon** for concurrent stages (`rayon::join`) and per-gem work (`par_iter`).
 - **Lazy introspection**: module discovery and vendor/cache listing run only for still-unresolved gems.
-- **Shared paths**: each file's constant references share one `Arc<str>` through matching.
+- **Shared names and paths**: large projects reference the same constants hundreds of thousands of times. `FileIndex` and the cache hold each name and each path once as `Arc<str>`. Each worker fills its own index with FxHash; paths are only appended to lists, never hashed.
 - **Output-aware matching**: JSON and verbose text collect full evidence. Other modes can stop at the first matching external reference. Every format writes through one stdout buffer, and JSON records borrow the results. Diff baselines skip evidence while deserializing.
 
 The benchmark suite in `benches/` covers cold and warm end-to-end runs, source-tree scaling, comment/heredoc-heavy Ruby and gitignored generated sources:

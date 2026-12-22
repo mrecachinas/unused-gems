@@ -8,6 +8,7 @@ use once_cell::sync::Lazy;
 use regex::bytes::Regex as BytesRegex;
 use regex::Regex;
 
+use crate::file_index::{self, FileIndex, FxHasher};
 use crate::types::{FileResult, GemEntry, GemSource, RailsFact, ScanResults};
 
 // YAML-specific regexes (rarely hit, not worth hand-rolling).
@@ -2272,46 +2273,6 @@ fn scan_gem_bin_filtered(bytes: &[u8], mask: &[u8], results: &mut Vec<String>) {
     }
 }
 
-/// Small, fast non-cryptographic hasher (FxHash) for short per-file keys.
-/// Inputs are local source files, so HashDoS resistance is not needed.
-#[derive(Default, Clone, Copy)]
-struct FxHasher {
-    hash: u64,
-}
-
-impl FxHasher {
-    #[inline]
-    fn add(&mut self, word: u64) {
-        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(SEED);
-    }
-}
-
-impl std::hash::Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            self.add(u64::from_le_bytes(*chunk));
-        }
-        if !rest.is_empty() {
-            let mut word = [0u8; 8];
-            word[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(word));
-        }
-    }
-
-    #[inline]
-    fn write_usize(&mut self, value: usize) {
-        self.add(value as u64);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-}
-
 /// Per-file set of unique constant names, borrowed from the file bytes so
 /// repeated occurrences never allocate.
 type FileModuleSet<'a> = HashSet<&'a [u8], std::hash::BuildHasherDefault<FxHasher>>;
@@ -2320,25 +2281,22 @@ type FileModuleSet<'a> = HashSet<&'a [u8], std::hash::BuildHasherDefault<FxHashe
 /// set the owned names are also returned (reused for the file's cache entry).
 fn merge_file_modules(
     names: FileModuleSet<'_>,
-    modules: &mut HashMap<String, HashSet<Arc<str>>>,
+    modules: &mut FileIndex,
     rel_path: &Arc<str>,
     keep_list: bool,
-) -> Vec<String> {
+) -> Vec<Arc<str>> {
     let mut owned = Vec::with_capacity(if keep_list { names.len() } else { 0 });
     for name in names {
         // Constant names are ASCII by construction; middleware strings may not be.
         let Ok(name) = std::str::from_utf8(name) else {
             continue;
         };
-        if let Some(files) = modules.get_mut(name) {
-            files.insert(Arc::clone(rel_path));
-        } else {
-            let mut files = HashSet::with_capacity(1);
-            files.insert(Arc::clone(rel_path));
-            modules.insert(name.to_string(), files);
-        }
+        file_index::add_use(modules, name, rel_path);
         if keep_list {
-            owned.push(name.to_string());
+            let shared = modules
+                .get_key_value(name)
+                .map(|(name, _)| Arc::clone(name));
+            owned.extend(shared);
         }
     }
     owned
@@ -2348,7 +2306,7 @@ fn merge_file_modules(
 fn scan_modules_filtered_into(
     bytes: &[u8],
     mask: &[u8],
-    modules: &mut HashMap<String, HashSet<Arc<str>>>,
+    modules: &mut FileIndex,
     rel_path: &Arc<str>,
 ) {
     let mut names = FileModuleSet::default();
@@ -2743,12 +2701,7 @@ fn push_rails_group_conditions(source: &str, bundler_groups: &mut Vec<String>) {
 /// Scan for middleware string-literal references (e.g. `config.middleware.use "Bullet::Rack"`)
 /// and insert each quoted module name into `modules`.
 #[cfg(test)]
-fn scan_middleware_refs(
-    bytes: &[u8],
-    mask: &[u8],
-    modules: &mut HashMap<String, HashSet<Arc<str>>>,
-    rel_path: &Arc<str>,
-) {
+fn scan_middleware_refs(bytes: &[u8], mask: &[u8], modules: &mut FileIndex, rel_path: &Arc<str>) {
     let mut names = FileModuleSet::default();
     collect_middleware_refs(bytes, mask, &mut names);
     merge_file_modules(names, modules, rel_path, false);
@@ -3025,7 +2978,6 @@ fn skip_whitespace_inline(bytes: &[u8], mut i: usize) -> usize {
 pub type CacheUpdate = crate::cache::CacheUpdate;
 
 type ScriptFileList = Vec<(String, Vec<String>)>;
-type ModuleMap = Vec<HashMap<String, HashSet<Arc<str>>>>;
 
 /// Default walker thread count. Conservative cap of 4 chosen because raising
 /// it globally regresses warm-cache and large generated-source workloads even
@@ -3246,12 +3198,12 @@ pub fn scan_source_tree_with_options(
     let script_files = Arc::new(Mutex::new(ScriptFileList::new()));
     let config_files = Mutex::new(HashMap::new());
     let configs = &config_files;
-    let thread_modules = Arc::new(Mutex::new(ModuleMap::new()));
+    let indexes = Arc::new(Mutex::new(Vec::<(FileIndex, FileIndex)>::new()));
     // Cache updates collected per-thread, merged after walk
     let cache_updates = Arc::new(Mutex::new(Vec::<CacheUpdate>::new()));
     let results_clone = Arc::clone(&results);
     let scripts_clone = Arc::clone(&script_files);
-    let modules_clone = Arc::clone(&thread_modules);
+    let indexes_clone = Arc::clone(&indexes);
     let cache_updates_clone = Arc::clone(&cache_updates);
     let cache_for_walk = Arc::clone(&cache);
     let dir_str_shared = Arc::new(dir_str);
@@ -3261,7 +3213,7 @@ pub fn scan_source_tree_with_options(
         let path_gems = Arc::clone(&path_gems);
         let shared = Arc::clone(&results_clone);
         let scripts = Arc::clone(&scripts_clone);
-        let modules_shared = Arc::clone(&modules_clone);
+        let indexes_shared = Arc::clone(&indexes_clone);
         let cache_shared = Arc::clone(&cache_for_walk);
         let cache_puts = Arc::clone(&cache_updates_clone);
         let dir_ref = Arc::clone(&dir_str_shared);
@@ -3271,14 +3223,29 @@ pub fn scan_source_tree_with_options(
             cache_buf: Vec<CacheUpdate>,
             shared: Arc<Mutex<Vec<FileResult>>>,
             scripts: Arc<Mutex<ScriptFileList>>,
-            modules_shared: Arc<Mutex<ModuleMap>>,
+            indexes_shared: Arc<Mutex<Vec<(FileIndex, FileIndex)>>>,
             cache_puts: Arc<Mutex<Vec<CacheUpdate>>>,
-            // Thread-local module accumulator: maps module_name → set of rel_paths.
-            // rel_paths are interned as Arc<str> so each file allocates the path
-            // once and per-module insertions are cheap refcount bumps (fix #10).
-            local_modules: HashMap<String, HashSet<Arc<str>>>,
+            local_requires: FileIndex,
+            local_modules: FileIndex,
         }
         impl FlushBuf {
+            fn add_requires(&mut self, paths: &[String], file: &Arc<str>) {
+                for path in paths {
+                    file_index::add_use(&mut self.local_requires, path, file);
+                }
+            }
+
+            /// Most files only contribute to the indexes.
+            fn keep(&mut self, result: FileResult) {
+                if !result.owners.is_empty()
+                    || !result.bundler_groups.is_empty()
+                    || result.bundler_require_all
+                    || !result.rails.is_empty()
+                {
+                    self.buf.push(result);
+                }
+            }
+
             fn flush_results(&mut self) {
                 if !self.buf.is_empty() {
                     self.shared.lock().unwrap().append(&mut self.buf);
@@ -3294,10 +3261,10 @@ pub fn scan_source_tree_with_options(
         impl Drop for FlushBuf {
             fn drop(&mut self) {
                 self.flush_results();
-                if !self.local_modules.is_empty() {
-                    let modules = std::mem::take(&mut self.local_modules);
-                    self.modules_shared.lock().unwrap().push(modules);
-                }
+                let requires = std::mem::take(&mut self.local_requires);
+                let modules = std::mem::take(&mut self.local_modules);
+                let mut indexes = self.indexes_shared.lock().unwrap();
+                indexes.push((requires, modules));
             }
         }
         let mut flush_buf = FlushBuf {
@@ -3306,9 +3273,10 @@ pub fn scan_source_tree_with_options(
             cache_buf: Vec::new(),
             shared: Arc::clone(&shared),
             scripts: Arc::clone(&scripts),
-            modules_shared: Arc::clone(&modules_shared),
+            indexes_shared: Arc::clone(&indexes_shared),
             cache_puts: Arc::clone(&cache_puts),
-            local_modules: HashMap::new(),
+            local_requires: FileIndex::default(),
+            local_modules: FileIndex::default(),
         };
         let mut parent_owners = HashMap::<PathBuf, Vec<String>>::new();
         Box::new(move |result| {
@@ -3317,7 +3285,6 @@ pub fn scan_source_tree_with_options(
                 Ok(entry) => {
                     if entry.file_type().is_some_and(|ft| ft.is_file()) {
                         let path = entry.path();
-                        let path_str = path.to_string_lossy().to_string();
                         let rel_path_cow = path
                             .strip_prefix(dir_ref.as_str())
                             .unwrap_or(path)
@@ -3341,8 +3308,11 @@ pub fn scan_source_tree_with_options(
                             .min_by_key(|path| path.len())
                             .unwrap_or(&rule_path);
                         let script = crate::scripts::script_kind(project_path, &file_name);
-                        let is_script = script.is_some();
-                        let owners = if (is_source || is_script) && !path_gems.is_empty() {
+                        if !is_source && script.is_none() {
+                            return ignore::WalkState::Continue;
+                        }
+                        let rel_path: Arc<str> = Arc::from(rel_path_cow.as_ref());
+                        let owners = if !path_gems.is_empty() {
                             let parent = path.parent().unwrap_or(path);
                             let resolve = |path: &Path| match std::fs::canonicalize(path) {
                                 Ok(source_path) => path_gems
@@ -3385,25 +3355,21 @@ pub fn scan_source_tree_with_options(
                             .and_then(Path::file_name)
                             .is_some_and(|dir| dir == "config");
                         let mut shared_bytes = None;
-                        let mut options = Vec::new();
                         if let Some(kind) = script {
                             match crate::scripts::read_script(path, kind, &file_name) {
                                 Ok(Some((kind, content))) => {
                                     let facts =
-                                        crate::scripts::script_facts(kind, &rel_path_cow, &content);
+                                        crate::scripts::script_facts(kind, &rel_path, &content);
                                     if !facts.commands.is_empty() {
                                         flush_buf
                                             .script_buf
-                                            .push((rel_path_cow.to_string(), facts.commands));
+                                            .push((rel_path.to_string(), facts.commands));
                                     }
-                                    for constant in facts.constants {
-                                        flush_buf
-                                            .local_modules
-                                            .entry(constant)
-                                            .or_default()
-                                            .insert(Arc::from(rel_path_cow.as_ref()));
+                                    for name in &facts.constants {
+                                        let modules = &mut flush_buf.local_modules;
+                                        file_index::add_use(modules, name, &rel_path);
                                     }
-                                    options = facts.requires;
+                                    flush_buf.add_requires(&facts.requires, &rel_path);
                                     shared_bytes = Some(content);
                                 }
                                 Ok(None) => {}
@@ -3426,7 +3392,13 @@ pub fn scan_source_tree_with_options(
                             }
                             shared_bytes = Some(content);
                         }
-                        if is_source {
+                        if !is_source {
+                            flush_buf.keep(FileResult {
+                                rel_path,
+                                owners,
+                                ..FileResult::default()
+                            });
+                        } else {
                             let metadata = use_cache.then(|| entry.metadata().ok()).flatten();
                             let cache_timestamp = metadata
                                 .as_ref()
@@ -3438,7 +3410,7 @@ pub fn scan_source_tree_with_options(
                                 .map(crate::cache::content_fingerprint);
                             let cache_hit = metadata.as_ref().and_then(|md| {
                                 cache_shared.lookup(
-                                    &rel_path_cow,
+                                    &rel_path,
                                     cache_timestamp,
                                     md.len(),
                                     #[cfg(not(unix))]
@@ -3447,28 +3419,23 @@ pub fn scan_source_tree_with_options(
                             });
 
                             if let Some(entry) = cache_hit {
-                                // Cache hit: reconstruct FileResult + modules without rescanning.
-                                let rel: Arc<str> = Arc::from(rel_path_cow.as_ref());
-                                for m in &entry.modules {
-                                    if let Some(files) = flush_buf.local_modules.get_mut(m.as_str())
-                                    {
-                                        files.insert(Arc::clone(&rel));
-                                    } else {
-                                        flush_buf
-                                            .local_modules
-                                            .insert(m.clone(), HashSet::from([Arc::clone(&rel)]));
-                                    }
+                                // Cache hit: reuse the file's facts without rescanning.
+                                for name in cache_shared.modules(entry) {
+                                    let modules = &mut flush_buf.local_modules;
+                                    file_index::add_shared_use(modules, name, &rel_path);
                                 }
-                                let file_result = FileResult {
-                                    rel_path: rel.to_string(),
+                                for path in cache_shared.requires(entry) {
+                                    let requires = &mut flush_buf.local_requires;
+                                    file_index::add_shared_use(requires, path, &rel_path);
+                                }
+                                flush_buf.keep(FileResult {
+                                    rel_path,
                                     owners,
-                                    requires: entry.requires.clone(),
-                                    modules: Vec::new(),
                                     bundler_groups: entry.bundler_groups.clone(),
                                     bundler_require_all: entry.bundler_require_all,
                                     rails: entry.rails.clone(),
-                                };
-                                flush_buf.buf.push(file_result);
+                                    ..FileResult::default()
+                                });
                             } else {
                                 // Cache miss: scan file
 
@@ -3477,48 +3444,35 @@ pub fn scan_source_tree_with_options(
                                     return ignore::WalkState::Continue;
                                 };
                                 if let Some(mut file_result) = scan_file_bytes_with(
-                                    &path_str,
-                                    &dir_ref,
+                                    &rel_path,
                                     &content,
                                     &mut flush_buf.local_modules,
                                     use_cache,
                                 ) {
                                     file_result.owners = owners;
+                                    let requires = std::mem::take(&mut file_result.requires);
+                                    flush_buf.add_requires(&requires, &rel_path);
                                     // The file's own unique module list doubles as its
                                     // cache entry (no scan of the thread-wide map).
                                     let file_modules = std::mem::take(&mut file_result.modules);
-                                    if use_cache {
-                                        if let Some(ref md) = metadata {
-                                            flush_buf.cache_buf.push(CacheUpdate {
-                                                #[cfg(not(unix))]
-                                                content_fingerprint: fingerprint.expect(
-                                                    "cached files are read before validation",
-                                                ),
-                                                rel_path: file_result.rel_path.clone(),
-                                                mtime: cache_timestamp,
-                                                size: md.len(),
-                                                requires: file_result.requires.clone(),
-                                                modules: file_modules,
-                                                bundler_groups: file_result.bundler_groups.clone(),
-                                                bundler_require_all: file_result
-                                                    .bundler_require_all,
-                                                rails: file_result.rails.clone(),
-                                            });
-                                        }
+                                    if let Some(ref md) = metadata {
+                                        flush_buf.cache_buf.push(CacheUpdate {
+                                            #[cfg(not(unix))]
+                                            content_fingerprint: fingerprint
+                                                .expect("cached files are read before validation"),
+                                            rel_path: rel_path.to_string(),
+                                            mtime: cache_timestamp,
+                                            size: md.len(),
+                                            requires,
+                                            modules: file_modules,
+                                            bundler_groups: file_result.bundler_groups.clone(),
+                                            bundler_require_all: file_result.bundler_require_all,
+                                            rails: file_result.rails.clone(),
+                                        });
                                     }
-                                    flush_buf.buf.push(file_result);
+                                    flush_buf.keep(file_result);
                                 }
                             }
-                            if flush_buf.buf.len() >= 256 {
-                                shared.lock().unwrap().append(&mut flush_buf.buf);
-                            }
-                        } else if is_script && !(owners.is_empty() && options.is_empty()) {
-                            flush_buf.buf.push(FileResult {
-                                rel_path: rel_path_cow.to_string(),
-                                owners,
-                                requires: options,
-                                ..FileResult::default()
-                            });
                         }
                     }
                 }
@@ -3531,13 +3485,16 @@ pub fn scan_source_tree_with_options(
         .map(|m| m.into_inner().unwrap_or_default())
         .unwrap_or_default();
 
-    // Merge thread-local module maps into global map
-    let all_thread_modules = Arc::try_unwrap(thread_modules)
+    let thread_indexes = Arc::try_unwrap(indexes)
         .map(|m| m.into_inner().unwrap_or_default())
         .unwrap_or_default();
+    let mut requires = FileIndex::default();
+    let mut modules = FileIndex::default();
+    for (thread_requires, thread_modules) in thread_indexes {
+        file_index::merge(&mut requires, thread_requires);
+        file_index::merge(&mut modules, thread_modules);
+    }
 
-    let mut requires: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
     let mut rails = Vec::new();
     let mut bundler_groups: HashSet<String> = HashSet::new();
     let mut bundler_require_all = false;
@@ -3546,12 +3503,10 @@ pub fn scan_source_tree_with_options(
     for r in all_results {
         let local = !r.owners.is_empty();
         if local {
-            file_owners.insert(r.rel_path.clone(), r.owners);
+            file_owners.insert(r.rel_path.to_string(), r.owners);
         }
-        rails.extend(r.rails.into_iter().map(|fact| (r.rel_path.clone(), fact)));
-        for req in r.requires {
-            requires.entry(req).or_default().insert(r.rel_path.clone());
-        }
+        let facts = r.rails.into_iter();
+        rails.extend(facts.map(|fact| (r.rel_path.to_string(), fact)));
         // A local gem's own Bundler setup is not the host's boot sequence.
         if !local {
             bundler_groups.extend(r.bundler_groups);
@@ -3560,19 +3515,6 @@ pub fn scan_source_tree_with_options(
     }
 
     rails.sort_by(|a, b| a.0.cmp(&b.0));
-    // Merge per-thread module maps (each module name allocated once per thread, not per file).
-    for thread_map in all_thread_modules {
-        for (module_name, files) in thread_map {
-            match modules.entry(module_name) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(files);
-                }
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    slot.get_mut().extend(files)
-                }
-            }
-        }
-    }
 
     if bundler_require_all {
         bundler_groups.insert("default".to_string());
@@ -3712,11 +3654,7 @@ fn is_storage_key(name: &[u8]) -> bool {
 // (FileContent enum removed — plain read() is faster for single sequential reads)
 
 #[cfg(test)]
-fn scan_file(
-    path: &str,
-    dir: &str,
-    thread_modules: &mut HashMap<String, HashSet<Arc<str>>>,
-) -> Option<FileResult> {
+fn scan_file(path: &str, dir: &str, thread_modules: &mut FileIndex) -> Option<FileResult> {
     scan_file_with(path, dir, thread_modules, true)
 }
 
@@ -3732,47 +3670,34 @@ fn read_source(path: &Path) -> Option<Vec<u8>> {
 fn scan_file_with(
     path: &str,
     dir: &str,
-    thread_modules: &mut HashMap<String, HashSet<Arc<str>>>,
+    thread_modules: &mut FileIndex,
     keep_module_list: bool,
 ) -> Option<FileResult> {
     // Plain read() is faster than mmap for single sequential reads (no VMA/TLB overhead)
     let bytes = read_source(Path::new(path))?;
-    scan_file_bytes_with(path, dir, &bytes, thread_modules, keep_module_list)
-}
-
-#[allow(dead_code)]
-fn scan_file_bytes(
-    path: &str,
-    dir: &str,
-    bytes: &[u8],
-    thread_modules: &mut HashMap<String, HashSet<Arc<str>>>,
-) -> Option<FileResult> {
-    scan_file_bytes_with(path, dir, bytes, thread_modules, true)
+    let path = Path::new(path);
+    let rel_path = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
+    scan_file_bytes_with(
+        &Arc::from(&*rel_path),
+        &bytes,
+        thread_modules,
+        keep_module_list,
+    )
 }
 
 fn scan_file_bytes_with(
-    path: &str,
-    dir: &str,
+    rel_path: &Arc<str>,
     bytes: &[u8],
-    thread_modules: &mut HashMap<String, HashSet<Arc<str>>>,
+    thread_modules: &mut FileIndex,
     keep_module_list: bool,
 ) -> Option<FileResult> {
     if bytes.is_empty() {
         return None;
     }
 
-    let rel_path = Path::new(path)
-        .strip_prefix(dir)
-        .unwrap_or(Path::new(path))
-        .display()
-        .to_string();
-    // Fix #10: intern rel_path as Arc<str> so each per-module insertion is a
-    // cheap Arc::clone instead of a fresh String allocation.
-    let rel_path_arc: Arc<str> = Arc::from(rel_path.as_str());
-
-    let full_path = Path::new(path);
-    let kind = source_kind(full_path).or_else(|| {
-        (full_path.extension().is_none() && has_ruby_shebang(bytes)).then_some(SourceKind::Ruby)
+    let path = Path::new(&**rel_path);
+    let kind = source_kind(path).or_else(|| {
+        (path.extension().is_none() && has_ruby_shebang(bytes)).then_some(SourceKind::Ruby)
     });
     let is_ruby = kind == Some(SourceKind::Ruby);
     let is_yaml = kind == Some(SourceKind::Yaml);
@@ -3821,11 +3746,11 @@ fn scan_file_bytes_with(
         collect_attachment_services(bytes, &mask, &mut services);
         rails.extend(services.into_iter().map(RailsFact::StorageService));
     }
-    if is_ruby && crate::rails_config::is_rails_config(Path::new(&rel_path)) {
+    if is_ruby && crate::rails_config::is_rails_config(path) {
         rails.extend(crate::rails_config::settings(bytes));
     }
 
-    if is_ruby && is_puma_config(Path::new(&rel_path)) {
+    if is_ruby && is_puma_config(path) {
         // `plugin :solid_queue` requires `puma/plugin/solid_queue`.
         static PLUGIN_RE: Lazy<BytesRegex> =
             Lazy::new(|| BytesRegex::new(r#"(?m)^[ \t]*(plugin)[ \t(]+[:"'](\w+)"#).unwrap());
@@ -3851,9 +3776,7 @@ fn scan_file_bytes_with(
         let mut names = FileModuleSet::default();
         collect_module_names(bytes, &mask, &mut names);
         collect_middleware_refs(bytes, &mask, &mut names);
-        let browser_spec = is_ruby
-            .then(|| browser_spec(Path::new(&rel_path), bytes, &mask))
-            .flatten();
+        let browser_spec = is_ruby.then(|| browser_spec(path, bytes, &mask)).flatten();
         let runs_browser = browser_spec.is_some();
         rails.extend(browser_spec.map(RailsFact::BrowserSpec));
         if (memmem::find(bytes, b"driven_by").is_some()
@@ -3879,13 +3802,13 @@ fn scan_file_bytes_with(
                 }
             }
         }
-        file_modules = merge_file_modules(names, thread_modules, &rel_path_arc, keep_module_list);
+        file_modules = merge_file_modules(names, thread_modules, rel_path, keep_module_list);
     }
 
     // YAML config patterns (keep regex — rarely hit, complex multiline patterns).
     // Fix #8: use regex::bytes::Regex to avoid the String::from_utf8_lossy
     // allocation; patterns are byte-compatible.
-    if is_yaml && is_rubocop_config(full_path) {
+    if is_yaml && is_rubocop_config(path) {
         rubocop_config_gems(bytes, &mut requires);
     } else if is_yaml
         && (memmem::find(bytes, b"rubocop").is_some()
@@ -3915,7 +3838,7 @@ fn scan_file_bytes_with(
     }
 
     Some(FileResult {
-        rel_path,
+        rel_path: Arc::clone(rel_path),
         owners: Vec::new(),
         requires,
         modules: file_modules,
@@ -4148,6 +4071,7 @@ fn rubocop_config_gems_fallback(bytes: &[u8], gems: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
     // ── Comment stripping (tested via scan_file behavior) ──
 
@@ -4331,7 +4255,7 @@ mod tests {
     fn heredoc_modules_are_filtered() {
         let input = b"doc = <<~HELP\n  Use MyGem::Config to configure\nHELP\nMyRealModule.call\n";
         let _block_ranges = build_block_comment_ranges(input);
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules = FileIndex::default();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
             {
@@ -4349,14 +4273,24 @@ mod tests {
         );
     }
 
+    /// Workers finish in any order, and so do the files in an index.
+    fn sorted_uses(index: &FileIndex) -> BTreeMap<&str, BTreeSet<&str>> {
+        let uses = index.iter();
+        uses.map(|(name, files)| (&**name, files.iter().map(|file| &**file).collect()))
+            .collect()
+    }
+
     fn ruby_findings(input: &[u8]) -> (Vec<String>, HashSet<String>) {
         let mask = build_skip_mask(input, true, LineCommentKind::Hash);
         let mut requires = Vec::new();
         scan_requires_filtered(input, &mask, &mut requires);
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
-        (requires, modules.into_keys().collect())
+        (
+            requires,
+            modules.keys().map(|name| name.to_string()).collect(),
+        )
     }
 
     fn assert_alpha_and_beta_visible(input: &[u8]) {
@@ -4450,7 +4384,7 @@ mod tests {
             "<p>it's</p>\n<%= %(don't) %>\n<%= Beta.x %>\n<p>isn't</p>\n<%= x ? 'a : 'b' %>\n<%= Alpha.y %>\n",
         )
         .unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         scan_file(
             file.to_str().unwrap(),
             dir.path().to_str().unwrap(),
@@ -4469,7 +4403,7 @@ mod tests {
         scan_requires_filtered(input, &mask, &mut requires);
         assert_eq!(requires, vec!["double_dynamic", "real"]);
 
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(!modules.contains_key("StaticSingle"));
@@ -4486,7 +4420,7 @@ mod tests {
         scan_requires_filtered(input, &mask, &mut requires);
         assert_eq!(requires, vec!["after_malformed"]);
 
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(modules.contains_key("AfterMalformed"));
@@ -4510,7 +4444,7 @@ AfterPercentLiterals.call
         scan_requires_filtered(input, &mask, &mut requires);
         assert_eq!(requires, vec!["after_percent_literals"]);
 
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         for hidden in [
@@ -4559,7 +4493,7 @@ AfterPercentLiterals.call
     fn two_heredocs_on_one_line_have_sequential_bodies() {
         let input = b"foo(<<~A, <<~'B')\n  #{Beta.x}\n  StaticA\nA\n  raw #{NotInterpolated}\nB\nAfter.call\n";
         let mask = build_skip_mask(input, true, LineCommentKind::Hash);
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(modules.contains_key("Beta"), "{modules:?}");
@@ -4584,7 +4518,7 @@ AfterPercentLiterals.call
             scan_requires_filtered(&input, &mask, &mut requires);
             assert_eq!(requires, vec!["after_adversarial_percent"]);
 
-            let mut modules = HashMap::new();
+            let mut modules = FileIndex::default();
             let path: Arc<str> = Arc::from("test.rb");
             scan_modules_filtered_into(&input, &mask, &mut modules, &path);
             assert!(!modules.contains_key("StaticValidPercent"));
@@ -4621,7 +4555,7 @@ require 'real_words'
         scan_requires_filtered(input, &mask, &mut requires);
         assert_eq!(requires, vec!["real_words"]);
 
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(!modules.contains_key("FakeWordsModule"));
@@ -4638,7 +4572,7 @@ require 'real_regex'
         scan_requires_filtered(input, &mask, &mut requires);
         assert_eq!(requires, vec!["real_regex"]);
 
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(!modules.contains_key("FakeRegexModule"));
@@ -4660,7 +4594,7 @@ require 'real_regex'
             scan_requires_filtered(&input, &mask, &mut requires);
             assert_eq!(requires, vec!["after_malformed_interpolation"]);
 
-            let mut modules = HashMap::new();
+            let mut modules = FileIndex::default();
             let path: Arc<str> = Arc::from("test.rb");
             scan_modules_filtered_into(&input, &mask, &mut modules, &path);
             assert!(!modules.contains_key("StaticInterpolationText"));
@@ -4691,7 +4625,7 @@ require 'real_regex'
         scan_requires_filtered(input, &mask, &mut requires);
         assert_eq!(requires, vec!["real"]);
 
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(!modules.contains_key("StaticSlash"));
@@ -4708,7 +4642,7 @@ require 'real_regex'
         scan_requires_filtered(input, &mask, &mut requires);
         assert_eq!(requires, vec!["dynamic", "real"]);
 
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(!modules.contains_key("StaticHeredoc"));
@@ -4764,7 +4698,7 @@ require 'real_regex'
         scan_requires_filtered(input, &mask, &mut requires);
         assert_eq!(requires, vec!["real"]);
 
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(!modules.contains_key("HiddenInterpolation"));
@@ -4783,7 +4717,7 @@ require 'real_regex'
     fn division_operator_does_not_start_regex_masking() {
         let input = b"ratio = Dividend / Divisor\nrequire 'real'\n";
         let mask = build_skip_mask(input, true, LineCommentKind::Hash);
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(modules.contains_key("Dividend"));
@@ -4794,7 +4728,7 @@ require 'real_regex'
     fn command_argument_regex_is_masked() {
         let input = b"puts /CommandRegexModule/\nRealModule.call\n";
         let mask = build_skip_mask(input, true, LineCommentKind::Hash);
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let path: Arc<str> = Arc::from("test.rb");
         scan_modules_filtered_into(input, &mask, &mut modules, &path);
         assert!(!modules.contains_key("CommandRegexModule"));
@@ -4835,7 +4769,7 @@ require 'real_regex'
         // (`MyNewModule:` would be a hash-key label, which is not a reference.)
         let input = b"# MyOldModule was removed\nMyNewModule.configure\n  key: value\n";
         let _block_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules = FileIndex::default();
         {
             let __mask = build_skip_mask(input, false, LineCommentKind::Hash);
             {
@@ -4937,7 +4871,7 @@ require 'real_regex'
         let rb = dir.path().join("app.rb");
         std::fs::write(&rb, "require 'foo'\n# require 'bar'\n").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -4950,7 +4884,7 @@ require 'real_regex'
         let yml = dir.path().join("rubocop.yml");
         std::fs::write(&yml, "require:\n  - rubocop-rails\n  - rubocop-rspec\n").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(yml.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -4964,7 +4898,7 @@ require 'real_regex'
         let yml = dir.path().join("rubocop.yml");
         std::fs::write(&yml, "plugins:\n  - rubocop-performance\n").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(yml.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -4981,7 +4915,7 @@ require 'real_regex'
         )
         .unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(yml.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -4998,7 +4932,7 @@ require 'real_regex'
         )
         .unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(yml.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -5086,7 +5020,7 @@ require 'real_regex'
             "inherit_gem: { rubocop-rails-omakase: rubocop.yml }\nplugins: [standard-performance]\n",
         )
         .unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(
             yml.to_str().unwrap(),
             dir.path().to_str().unwrap(),
@@ -5105,7 +5039,7 @@ require 'real_regex'
         let rb = dir.path().join("empty.rb");
         std::fs::write(&rb, "").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_none()); // empty files are skipped
     }
@@ -5116,7 +5050,7 @@ require 'real_regex'
         let rb = dir.path().join("config.rb");
         std::fs::write(&rb, "Bundler.require(*Rails.groups)\n").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -5133,7 +5067,7 @@ require 'real_regex'
         )
         .unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -5153,7 +5087,7 @@ require 'real_regex'
         )
         .unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -5278,7 +5212,7 @@ require 'real_regex'
         let rb = dir.path().join("config.rb");
         std::fs::write(&rb, "groups = Rails.groups\nBundler.require(*groups)\n").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -5291,7 +5225,7 @@ require 'real_regex'
         let rb = dir.path().join("config.rb");
         std::fs::write(&rb, "Bundler.require\n").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         let r = result.unwrap();
@@ -5305,7 +5239,7 @@ require 'real_regex'
         let rb = dir.path().join("app.rb");
         std::fs::write(&rb, "class MyApp < Rails::Application\nend\n").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         assert!(modules.contains_key("MyApp"));
@@ -5318,7 +5252,7 @@ require 'real_regex'
         let rb = dir.path().join("app.rb");
         std::fs::write(&rb, "autoload :Foo, 'foo/bar'\n").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         assert!(result.unwrap().requires.contains(&"foo/bar".to_string()));
@@ -5330,7 +5264,7 @@ require 'real_regex'
         let rb = dir.path().join("binstub.rb");
         std::fs::write(&rb, "Gem.bin_path('rake', 'rake')\n").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(rb.to_str().unwrap(), &dir_str, &mut modules);
         assert!(result.is_some());
         assert!(result.unwrap().requires.contains(&"rake".to_string()));
@@ -5444,14 +5378,14 @@ require 'real_regex'
         assert_eq!(
             results.requires["real"]
                 .iter()
-                .map(Path::new)
+                .map(|file| Path::new(&**file))
                 .collect::<HashSet<_>>(),
             HashSet::from([Path::new("bin/direct"), Path::new("bin/tool")])
         );
 
         let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
         let (cold, updates) = scan_source_tree(dir.path(), &[], cache);
-        assert_eq!(cold.requires, results.requires);
+        assert_eq!(sorted_uses(&cold.requires), sorted_uses(&results.requires));
         assert_eq!(updates.len(), 2);
         let mut cache = crate::cache::FileCache::load(dir.path());
         for update in updates {
@@ -5461,7 +5395,7 @@ require 'real_regex'
         let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
         let (warm, updates) = scan_source_tree(dir.path(), &[], cache);
         assert!(updates.is_empty());
-        assert_eq!(warm.requires, results.requires);
+        assert_eq!(sorted_uses(&warm.requires), sorted_uses(&results.requires));
     }
 
     #[test]
@@ -5478,14 +5412,15 @@ require 'real'
 __END__
 require 'data_only'
 "#;
-        let mut modules = HashMap::new();
-        let result = scan_file_bytes("bin/tool", "", bytes, &mut modules).unwrap();
+        let mut modules = FileIndex::default();
+        let path = Arc::from("bin/tool");
+        let result = scan_file_bytes_with(&path, bytes, &mut modules, false).unwrap();
         assert_eq!(result.requires, vec!["real"]);
     }
 
     #[test]
     fn puma_plugins_are_requires() {
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let source = b"port 3000\nplugin :tmp_restart\n  plugin 'solid_queue' if ENV['X']\n# plugin :commented\n";
         for (path, expected) in [
             (
@@ -5498,7 +5433,7 @@ require 'data_only'
             ),
             ("lib/puma.rb", vec![]),
         ] {
-            let result = scan_file_bytes(path, "", source, &mut modules);
+            let result = scan_file_bytes_with(&Arc::from(path), source, &mut modules, false);
             assert_eq!(result.unwrap().requires, expected, "{path}");
         }
     }
@@ -5594,7 +5529,7 @@ require 'data_only'
         }
         let cache = Arc::new(crate::cache::FileCache::disabled());
         let (results, _) = scan_source_tree(dir.path(), &default_skip_dirs(), cache);
-        let mut requires: Vec<_> = results.requires.into_keys().collect();
+        let mut requires: Vec<_> = results.requires.keys().map(|name| &**name).collect();
         requires.sort();
         assert_eq!(
             requires,
@@ -5762,8 +5697,8 @@ require 'data_only'
             &options,
         );
         assert_eq!(warm.file_owners, cold.file_owners);
-        assert_eq!(warm.requires, cold.requires);
-        assert_eq!(warm.modules, cold.modules);
+        assert_eq!(sorted_uses(&warm.requires), sorted_uses(&cold.requires));
+        assert_eq!(sorted_uses(&warm.modules), sorted_uses(&cold.modules));
 
         let cache = Arc::new(crate::cache::FileCache::load(dir.path()));
         let (without_path, updates) = scan_source_tree(dir.path(), &[], cache);
@@ -5918,16 +5853,16 @@ require 'data_only'
         let dir = tempfile::tempdir().unwrap();
         let rb = dir.path().join("a.rb");
         std::fs::write(&rb, "Foo.a\nFoo.b\nBar::Baz.c\nFoo.d\n").unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(
             rb.to_str().unwrap(),
             dir.path().to_str().unwrap(),
             &mut modules,
         )
         .unwrap();
-        let mut own = result.modules.clone();
+        let mut own: Vec<_> = result.modules.iter().map(|name| &**name).collect();
         own.sort();
-        assert_eq!(own, vec!["Bar::Baz", "Foo"]);
+        assert_eq!(own, ["Bar::Baz", "Foo"]);
         assert_eq!(modules["Foo"].len(), 1);
     }
 
@@ -6293,7 +6228,7 @@ require 'data_only'
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("tasks.rake");
         std::fs::write(&f, "require 'rails'\n").unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(
             f.to_str().unwrap(),
             dir.path().to_str().unwrap(),
@@ -6308,7 +6243,7 @@ require 'data_only'
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("view.haml");
         std::fs::write(&f, "= require 'haml_helper'\n").unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(
             f.to_str().unwrap(),
             dir.path().to_str().unwrap(),
@@ -6347,7 +6282,7 @@ require 'data_only'
         for (name, content, expected_require, expected_module, static_module) in cases {
             let file = dir.path().join(name);
             std::fs::write(&file, content).unwrap();
-            let mut modules = HashMap::new();
+            let mut modules = FileIndex::default();
             let result = scan_file(
                 file.to_str().unwrap(),
                 dir.path().to_str().unwrap(),
@@ -6364,13 +6299,13 @@ require 'data_only'
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(name);
         std::fs::write(&file, content).unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         scan_file(
             file.to_str().unwrap(),
             dir.path().to_str().unwrap(),
             &mut modules,
         );
-        modules.into_keys().collect()
+        modules.keys().map(|name| name.to_string()).collect()
     }
 
     #[test]
@@ -6482,7 +6417,7 @@ require 'data_only'
         for (name, content, expected_modules, expected_require, static_module) in cases {
             let file = dir.path().join(name);
             std::fs::write(&file, content).unwrap();
-            let mut modules = HashMap::new();
+            let mut modules = FileIndex::default();
             let result = scan_file(
                 file.to_str().unwrap(),
                 dir.path().to_str().unwrap(),
@@ -6505,7 +6440,7 @@ require 'data_only'
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("test.gemspec");
         std::fs::write(&f, "require 'mygem/version'\n").unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(
             f.to_str().unwrap(),
             dir.path().to_str().unwrap(),
@@ -6523,7 +6458,7 @@ require 'data_only'
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("test.builder");
         std::fs::write(&f, "require 'builder_lib'\n").unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(
             f.to_str().unwrap(),
             dir.path().to_str().unwrap(),
@@ -6537,7 +6472,7 @@ require 'data_only'
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("show.json.jbuilder");
         std::fs::write(&f, "json.name @user.name\n").unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(
             f.to_str().unwrap(),
             dir.path().to_str().unwrap(),
@@ -6551,7 +6486,7 @@ require 'data_only'
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("empty.rb");
         std::fs::write(&f, "").unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(
             f.to_str().unwrap(),
             dir.path().to_str().unwrap(),
@@ -6565,7 +6500,7 @@ require 'data_only'
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("Rakefile");
         std::fs::write(&f, "require 'bundler'\n").unwrap();
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         let result = scan_file(
             f.to_str().unwrap(),
             dir.path().to_str().unwrap(),
@@ -6639,7 +6574,7 @@ require 'data_only'
     #[test]
     fn non_ruby_modules_filtered_comment_skipped() {
         let input = b"# MyModule\nRealModule\n";
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         {
             let __mask = build_skip_mask(input, false, LineCommentKind::Hash);
             {
@@ -6655,7 +6590,7 @@ require 'data_only'
     fn ruby_modules_filtered_block_comment_skipped() {
         let input = b"=begin\nSkippedModule\n=end\nRealModule\n";
         let _ranges = build_block_comment_ranges(input);
-        let mut modules = HashMap::new();
+        let mut modules = FileIndex::default();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
             {
@@ -6759,7 +6694,7 @@ require 'data_only'
     #[test]
     fn middleware_use_string() {
         let input = b"config.middleware.use \"Bullet::Rack\"\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules = FileIndex::default();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
             {
@@ -6776,7 +6711,7 @@ require 'data_only'
     #[test]
     fn middleware_insert_before_string() {
         let input = b"config.middleware.insert_before Rack::Runtime, \"BatchLoader::Middleware\"\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules = FileIndex::default();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
             {
@@ -6815,7 +6750,7 @@ require 'data_only'
             ),
         ] {
             let mask = build_skip_mask(input, true, LineCommentKind::Hash);
-            let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+            let mut modules = FileIndex::default();
             let rel: Arc<str> = Arc::from("test.rb");
             scan_middleware_refs(input, &mask, &mut modules, &rel);
             let text = String::from_utf8_lossy(input);
@@ -6851,7 +6786,7 @@ w = cond ? Eta : Theta
     #[test]
     fn middleware_symbol_ignored() {
         let input = b"config.middleware.use MyClass\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules = FileIndex::default();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
             {
@@ -6868,7 +6803,7 @@ w = cond ? Eta : Theta
     #[test]
     fn middleware_commented() {
         let input = b"# config.middleware.use \"Bullet::Rack\"\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules = FileIndex::default();
         {
             let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
             {
@@ -6885,7 +6820,7 @@ w = cond ? Eta : Theta
     #[test]
     fn middleware_stack_shovel_string() {
         let input = b"config.middleware_stack << \"Bullet::Rack\"\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules = FileIndex::default();
         let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
         let __rp: Arc<str> = Arc::from("test.rb");
         scan_middleware_refs(input, &__mask, &mut modules, &__rp);
@@ -6895,7 +6830,7 @@ w = cond ? Eta : Theta
     #[test]
     fn rack_builder_use_string() {
         let input = b"Rack::Builder.new { use \"BatchLoader::Middleware\" }\n";
-        let mut modules: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+        let mut modules = FileIndex::default();
         let __mask = build_skip_mask(input, true, LineCommentKind::Hash);
         let __rp: Arc<str> = Arc::from("test.rb");
         scan_middleware_refs(input, &__mask, &mut modules, &__rp);
