@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::platforms::gem_platform_matches;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockedSource {
     Registry,
@@ -74,7 +76,7 @@ impl Lockfile {
                         artifact.source == LockedSource::Registry
                             && artifact.platform.as_deref().is_some_and(|platform| {
                                 platform != current_platform
-                                    && Self::compatible_gem_platform(platform, current_platform)
+                                    && gem_platform_matches(platform, current_platform)
                             })
                     })
                     .map(|artifact| artifact.full_name(gem_name)),
@@ -91,19 +93,6 @@ impl Lockfile {
         );
         preferred.dedup();
         preferred
-    }
-
-    fn compatible_gem_platform(locked: &str, current: &str) -> bool {
-        // RubyGems treats unsuffixed Linux runtimes as GNU, not musl.
-        if let Some(cpu) = current.strip_suffix("-linux") {
-            return locked.strip_suffix("-linux-gnu") == Some(cpu);
-        }
-        locked
-            .strip_prefix(current)
-            .is_some_and(|suffix| suffix.starts_with('-'))
-            || current
-                .strip_prefix(locked)
-                .is_some_and(|suffix| suffix.starts_with('-'))
     }
 
     pub fn merge(&mut self, other: Lockfile) {
@@ -437,18 +426,6 @@ PLATFORMS
                 "nokogiri-1.18.9".to_string()
             ]
         );
-    }
-
-    #[test]
-    fn linux_runtime_does_not_accept_musl_only_artifacts() {
-        assert!(!Lockfile::compatible_gem_platform(
-            "x86_64-linux-musl",
-            "x86_64-linux"
-        ));
-        assert!(Lockfile::compatible_gem_platform(
-            "x86_64-linux",
-            "x86_64-linux-musl"
-        ));
     }
 
     #[test]

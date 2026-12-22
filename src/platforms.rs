@@ -1,11 +1,11 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Upper bound on the `ruby` platform probe; a hung shim (rbenv/asdf/mise
-/// prompting, a broken wrapper) must not stall the whole scan.
-const RUBY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on running `ruby`; a hung shim (rbenv/asdf/mise prompting, a
+/// broken wrapper) must not stall the whole scan.
+const RUBY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct RuntimePlatform {
@@ -14,6 +14,17 @@ pub struct RuntimePlatform {
 }
 
 impl RuntimePlatform {
+    /// `arch` is `RbConfig::CONFIG["arch"]`, e.g. `arm64-darwin25`.
+    fn new(engine: &str, ruby_platform: &str, version: &str, arch: &str) -> Self {
+        // `Gem::Platform.new(arch).to_s`: `arm64-darwin-25`.
+        let (cpu, os, os_version) = parse_gem_platform(arch);
+        let gem_platform: Vec<&str> = [cpu, Some(os), os_version].into_iter().flatten().collect();
+        RuntimePlatform {
+            dsl_tokens: derive_platform_tokens(engine, ruby_platform, version),
+            gem_platform: (!arch.is_empty()).then(|| gem_platform.join("-")),
+        }
+    }
+
     pub fn dsl_tokens(&self) -> &HashSet<String> {
         &self.dsl_tokens
     }
@@ -30,8 +41,52 @@ pub fn resolve_current_runtime(project_dir: &Path) -> RuntimePlatform {
         project_dir,
         runtime_override.as_deref(),
         token_override.as_deref(),
-        probe_ruby_platform,
+        |project_dir| {
+            let ruby = ruby_on_path();
+            let behind_shim = || crate::introspect::ruby_behind_shim(ruby.as_deref()?, project_dir);
+            ruby.as_deref()
+                .and_then(installed_ruby_platform)
+                .or_else(|| installed_ruby_platform(&behind_shim()?))
+                .or_else(|| probe_ruby_platform(project_dir))
+        },
     )
+}
+
+fn ruby_on_path() -> Option<PathBuf> {
+    let name = format!("ruby{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&name))
+        .find(|ruby| ruby.is_file())
+}
+
+/// Version and platform of an installed Ruby from the location of its
+/// `rbconfig.rb`: `<prefix>/lib/ruby/3.4.0/x86_64-linux/`. Starting Ruby to ask
+/// takes longer than scanning most apps. JRuby and TruffleRuby don't have that
+/// file.
+fn installed_ruby_platform(ruby: &Path) -> Option<RuntimePlatform> {
+    let ruby = ruby.canonicalize().ok()?;
+    if !ruby.file_name()?.to_str()?.starts_with("ruby") {
+        return None;
+    }
+    let library = ruby.parent()?.parent()?.join("lib").join("ruby");
+    let names = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.filter_map(|entry| entry.file_name().into_string().ok())
+    };
+    let mut installed = Vec::new();
+    for version in names(&library).filter(|name| name.starts_with(|c: char| c.is_ascii_digit())) {
+        let dir = library.join(&version);
+        for arch in names(&dir).filter(|name| name.contains('-')) {
+            if dir.join(&arch).join("rbconfig.rb").is_file() {
+                installed.push((version.clone(), arch));
+            }
+        }
+    }
+    // Several versions can share a prefix such as /usr/local.
+    let [(version, arch)] = &installed[..] else {
+        return None;
+    };
+    Some(RuntimePlatform::new("ruby", arch, version, arch))
 }
 
 fn resolve_current_runtime_with<F>(
@@ -71,33 +126,42 @@ fn parse_runtime_override(value: &str) -> Option<RuntimePlatform> {
     if fields.next().is_some() {
         return None;
     }
-    Some(RuntimePlatform {
-        dsl_tokens: derive_platform_tokens(engine, ruby_platform, version),
-        gem_platform: (!gem_platform.is_empty()).then(|| gem_platform.to_string()),
-    })
+    Some(RuntimePlatform::new(
+        engine,
+        ruby_platform,
+        version,
+        gem_platform,
+    ))
 }
 
-fn ruby_probe_command(project_dir: &Path) -> Command {
+/// Runs from the project so that shims and per-directory version files pick
+/// the Ruby that the project itself would use.
+fn ruby_command(project_dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("ruby");
-    command.current_dir(project_dir).args([
-        "-rrubygems",
-        "-e",
-        "puts RUBY_ENGINE; puts RUBY_PLATFORM; puts RUBY_VERSION; puts Gem::Platform.local",
-    ]);
+    command
+        .current_dir(project_dir)
+        .env_remove("RUBYOPT")
+        .args(args);
     command
 }
 
+/// Output of `ruby` with the given arguments, unless it fails or hangs.
+pub(crate) fn run_ruby(project_dir: &Path, args: &[&str]) -> Option<String> {
+    run_with_timeout(ruby_command(project_dir, args), RUBY_TIMEOUT)
+}
+
 fn probe_ruby_platform(project_dir: &Path) -> Option<RuntimePlatform> {
-    let stdout = run_with_timeout(ruby_probe_command(project_dir), RUBY_PROBE_TIMEOUT)?;
+    let script = "puts RUBY_ENGINE, RUBY_PLATFORM, RUBY_VERSION, RbConfig::CONFIG['arch']";
+    // RubyGems would take most of the startup time.
+    let args = ["--disable-gems", "-rrbconfig", "-e", script];
+    let stdout = run_ruby(project_dir, &args)?;
     let mut lines = stdout.lines();
-    let engine = lines.next()?;
-    let ruby_platform = lines.next()?;
-    let version = lines.next()?;
-    let gem_platform = lines.next()?;
-    Some(RuntimePlatform {
-        dsl_tokens: derive_platform_tokens(engine, ruby_platform, version),
-        gem_platform: (!gem_platform.is_empty()).then(|| gem_platform.to_string()),
-    })
+    Some(RuntimePlatform::new(
+        lines.next()?,
+        lines.next()?,
+        lines.next()?,
+        lines.next()?,
+    ))
 }
 
 /// Run `command`, returning its stdout when it exits successfully within
@@ -123,11 +187,11 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Option<String> {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(1));
             }
             Ok(None) => {
                 eprintln!(
-                    "Warning: `ruby` platform probe timed out after {}s — using fallback platform",
+                    "Warning: `ruby` did not respond within {}s; continuing without it",
                     timeout.as_secs_f32()
                 );
                 let _ = child.kill();
@@ -143,6 +207,78 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Option<String> {
     };
     let output = reader.join().ok()??;
     status.success().then_some(output)
+}
+
+/// Whether a gem built for the platform `gem` runs on `local`, like RubyGems'
+/// `Gem::Platform#===`: `java` gems run on `universal-java-21` and
+/// `universal-darwin` gems on `arm64-darwin-25`.
+pub fn gem_platform_matches(gem: &str, local: &str) -> bool {
+    let (gem_cpu, gem_os, gem_version) = parse_gem_platform(gem);
+    let (cpu, os, version) = parse_gem_platform(local);
+    if gem_os.starts_with("mingw")
+        && os.starts_with("mingw")
+        && (gem_cpu == Some("universal") || cpu == Some("universal"))
+    {
+        return true;
+    }
+    let is_any = |cpu: Option<&str>| cpu.is_none_or(|cpu| cpu == "universal");
+    let same_cpu = is_any(gem_cpu)
+        || is_any(cpu)
+        || gem_cpu == cpu
+        || (gem_cpu == Some("arm") && cpu.is_some_and(|cpu| cpu.starts_with("armv")));
+    let same_version = if os == "linux" {
+        // An unmarked platform means glibc, but a gem without a libc in its
+        // platform also runs on musl.
+        let runs_on_musl = || {
+            let abi = gem_version.unwrap_or_default();
+            ["musl", "musleabi", "musleabihf"]
+                .iter()
+                .any(|libc| version.is_some_and(|v| v.strip_prefix(libc) == Some(abi)))
+        };
+        linux_libc(gem_version) == linux_libc(version) || runs_on_musl()
+    } else {
+        gem_version.is_none() || version.is_none() || gem_version == version
+    };
+    same_cpu && gem_os == os && same_version
+}
+
+/// CPU, OS and version of a gem platform such as `x86_64-linux-musl`.
+fn parse_gem_platform(name: &str) -> (Option<&str>, &str, Option<&str>) {
+    let name = name.trim_end_matches('-');
+    let (cpu, os) = match name.split_once('-') {
+        Some((cpu, os)) => (Some(cpu), os),
+        None => (None, name),
+    };
+    let cpu = cpu.map(|cpu| match cpu.as_bytes() {
+        [b'i', b'0'..=b'9', b'8', b'6'] => "x86",
+        _ => cpu,
+    });
+    if os == "jruby" {
+        return (cpu, "java", None);
+    }
+    for family in [
+        "aix", "cygwin", "darwin", "freebsd", "java", "linux", "mingw32", "mingw", "mswin64",
+        "mswin32", "openbsd", "solaris",
+    ] {
+        if let Some(at) = os.find(family) {
+            let cpu = cpu.or((family == "mswin32").then_some("x86"));
+            let version = os[at + family.len()..].trim_start_matches(['-', '_']);
+            return (cpu, family, (!version.is_empty()).then_some(version));
+        }
+    }
+    (cpu, os, None)
+}
+
+/// The libc in a Linux platform version, or `None` for glibc: `gnueabihf`
+/// → `None`, `musleabihf` → `musl`.
+fn linux_libc(version: Option<&str>) -> Option<&str> {
+    let version = version?;
+    let version = version.strip_prefix("gnu").unwrap_or(version);
+    let version = version
+        .strip_suffix("eabihf")
+        .or_else(|| version.strip_suffix("eabi"))
+        .unwrap_or(version);
+    (!version.is_empty()).then_some(version)
 }
 
 pub fn derive_platform_tokens(engine: &str, ruby_platform: &str, version: &str) -> HashSet<String> {
@@ -242,6 +378,62 @@ mod tests {
 
     fn set(tokens: &[&str]) -> HashSet<String> {
         tokens.iter().map(|token| (*token).to_string()).collect()
+    }
+
+    #[test]
+    fn installed_ruby_platform_comes_from_the_rbconfig_location() {
+        let prefix = tempfile::tempdir().unwrap();
+        let add = |path: &str| {
+            let path = prefix.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        add("bin/ruby");
+        add("lib/ruby/gems/3.4.0/gems/a-1.0.0/lib/a.rb");
+        add("lib/ruby/3.4.0/net/http.rb");
+        let platform = || installed_ruby_platform(&prefix.path().join("bin/ruby"));
+        assert!(platform().is_none());
+
+        add("lib/ruby/3.4.0/i686-linux-musl/rbconfig.rb");
+        let found = platform().unwrap();
+        assert_eq!(found.gem_platform(), Some("x86-linux-musl"));
+        assert_eq!(
+            *found.dsl_tokens(),
+            set(&["ruby", "ruby_34", "mri", "mri_34"])
+        );
+
+        // Two versions in one prefix: only Ruby knows which one runs.
+        add("lib/ruby/3.3.0/i686-linux-musl/rbconfig.rb");
+        assert!(platform().is_none());
+        add("bin/jruby");
+        assert!(installed_ruby_platform(&prefix.path().join("bin/jruby")).is_none());
+    }
+
+    #[test]
+    fn gem_platforms_match_like_rubygems() {
+        for (gem, local, expected) in [
+            ("java", "universal-java-21", true),
+            ("universal-java-17", "universal-java-21", false),
+            ("universal-darwin", "arm64-darwin-25", true),
+            ("arm64-darwin", "arm64-darwin-25", true),
+            ("arm64-darwin-24", "arm64-darwin-25", false),
+            ("x86_64-darwin", "arm64-darwin-25", false),
+            ("x86-linux", "i686-linux", true),
+            ("x86_64-linux", "x86_64-linux-gnu", true),
+            ("x86_64-linux-gnu", "x86_64-linux", true),
+            ("x86_64-linux", "x86_64-linux-musl", true),
+            ("x86_64-linux-musl", "x86_64-linux", false),
+            ("arm-linux", "armv7l-linux-gnueabihf", true),
+            ("arm-linux-musleabihf", "arm-linux-gnueabihf", false),
+            ("x64-mingw32", "x64-mingw-ucrt", false),
+            ("universal-mingw32", "x64-mingw-ucrt", true),
+        ] {
+            assert_eq!(
+                gem_platform_matches(gem, local),
+                expected,
+                "{gem} on {local}"
+            );
+        }
     }
 
     #[test]
@@ -362,7 +554,7 @@ mod tests {
         assert_eq!(runtime.dsl_tokens, set(&["jruby"]));
         assert_eq!(runtime.gem_platform.as_deref(), Some("java"));
         assert_eq!(
-            ruby_probe_command(&project_dir).get_current_dir(),
+            ruby_command(&project_dir, &[]).get_current_dir(),
             Some(project_dir.as_path())
         );
     }

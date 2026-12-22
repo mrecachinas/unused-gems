@@ -23,11 +23,10 @@ This document explains how `unused-gems` decides whether a gem is used. For inst
 ```mermaid
 flowchart TD
     GF["Parse Gemfile(s)<br/><i>gemfile.rs</i>"] --> LK["Parse lockfile(s)<br/><i>lockfile.rs</i>"]
-    LK --> PF["Drop declarations for<br/>other platforms<br/><i>platforms.rs</i>"]
-
-    PF --> J1{{"rayon::join"}}
-    J1 --> IDX["Find gem paths +<br/>build gem index<br/><i>introspect.rs</i>"]
-    J1 --> VC["Index vendor/cache<br/>.gem files"]
+    LK --> J1{{"rayon::join"}}
+    J1 --> PF["Resolve platform, drop<br/>other declarations<br/><i>platforms.rs</i>"]
+    PF --> IDX["Find gem paths +<br/>build gem index<br/><i>introspect.rs</i>"]
+    PF --> VC["Index vendor/cache<br/>.gem files"]
     J1 --> SCAN["Walk & scan source tree<br/><i>scanner.rs</i>"]
     SCAN --> CFG["Resolve Rails config<br/>(YAML adapters, storage services,<br/>settings, test drivers)"]
     IDX --> J2{{"rayon::join"}}
@@ -64,7 +63,7 @@ All modules live flat under `src/` and are function-based (no traits). They are 
 | `types.rs` | Shared types: `GemEntry`, `GemDeclaration`, `ScanResults`, `GemResult`, `Evidence` |
 | `gemfile.rs` | Gemfile / `gems.rb` / gemspec parsing via the ruby-prism AST |
 | `lockfile.rs` | `Gemfile.lock` / `gems.locked` parsing, locked versions, transitive dependency counts |
-| `platforms.rs` | Bundler platform tokens and current runtime platform resolution |
+| `platforms.rs` | Bundler platform tokens, current runtime platform resolution and RubyGems' platform matching |
 | `introspect.rs` | Locating installed gems, require paths, module names, namespace ownership, vendor/cache |
 | `known.rs` | Curated require paths and module names for gems that heuristics get wrong |
 | `scanner.rs` | Parallel directory walk and hand-rolled byte scanners for Ruby, ERB, Haml, Slim, YAML |
@@ -80,7 +79,7 @@ All modules live flat under `src/` and are function-based (no traits). They are 
 ```mermaid
 flowchart LR
     main --> gemfile & lockfile & platforms & introspect & scanner & matcher & ignore & output & diff
-    lockfile --> gemfile
+    lockfile --> gemfile & platforms
     introspect --> known & lockfile
     scanner --> cache & scripts & rails_config
     scripts --> introspect & lockfile
@@ -199,6 +198,7 @@ flowchart LR
 - An existing `Gemfile` wins over `gems.rb`, even if it is invalid.
 - Every analyzed Gemfile (including `eval_gemfile` targets) must be a readable regular file with valid Ruby syntax, otherwise the run exits `2`. `--allow-missing-gemfile` does not suppress this.
 - Lockfiles of Gemfiles that are not analyzed are ignored.
+- A platform-specific locked gem is found with RubyGems' own matching rules, so a `java` gem counts as installed on `universal-java-21` and a `universal-darwin` gem on `arm64-darwin-25`.
 - With repeated `--gemfile`, each manifest selects its own installed and cached artifacts from a shared directory listing. Their require paths, constants and executables contribute to one result per gem name. The source tree is scanned once.
 - The directory of each analyzed Gemfile is a project, like the scan root: its `.bundle/config`, `vendor/cache`, CI files and `bin/`, `script/` and `scripts/` are used, and its `tmp/`, `log/`, `vendor/` and similar directories are skipped. Scripts of nested apps whose Gemfile isn't analyzed don't count.
 
@@ -237,8 +237,10 @@ flowchart TD
     A["BUNDLE_PATH from .bundle/config or environment<br/>(ruby/API of active Ruby, else newest)"] --> B
     B["GEM_PATH + GEM_HOME"] --> C
     C["Version-manager probes:<br/>rbenv · rvm · mise · asdf · chruby · ruby on PATH<br/>→ PREFIX/lib/ruby/gems/API + ~/.gem/ruby/API"] --> D
-    D["gem environment gempath<br/>(run in project dir, last resort)"]
+    D["ruby -e 'puts Gem.path'<br/>(run in project dir, last resort)"]
 ```
+
+Starting Ruby takes longer than scanning most apps, so it is avoided where possible. When the Gemfile or lockfile depends on the platform, `platforms.rs` first looks for the `rbconfig.rb` of the `ruby` on `PATH`: `<prefix>/lib/ruby/3.4.0/x86_64-linux/` names both the version and the platform. rbenv, asdf and mise shims are resolved from their version files. Only other installs, such as JRuby and TruffleRuby, are asked by running them without RubyGems. All of this happens while the source tree is scanned.
 
 Installed versions are ordered with `Gem::Version` semantics (prereleases first). Lockfile versions and git revisions **constrain** which installation is introspected: if the locked version is missing, a warning is printed once and the gem falls back to curated metadata, heuristics and matching `vendor/cache` artifacts — never another installed version or a stale checkout. Without a lockfile, registry gems use the newest installed version.
 

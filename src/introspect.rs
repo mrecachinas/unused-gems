@@ -172,6 +172,16 @@ fn push_unique_dir(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// Whether Ruby ships this exact gem version as a default gem. Those have a
+/// gemspec but nothing under `gems/`.
+pub fn is_default_gem(gem_paths: &[PathBuf], full_name: &str) -> bool {
+    gem_paths.iter().any(|base| {
+        base.join("specifications/default")
+            .join(format!("{full_name}.gemspec"))
+            .is_file()
+    })
+}
+
 /// The gem directory under a project's configured BUNDLE_PATH.
 pub fn bundled_gem_path(project_dir: &Path) -> Option<PathBuf> {
     let bundle_path = project_dir.join(configured_bundle_path(project_dir)?);
@@ -182,7 +192,7 @@ pub fn bundled_gem_path(project_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Find gem installation directories. Tries fast filesystem probes first,
-/// only falling back to the `gem` subprocess as a last resort.
+/// only starting Ruby as a last resort.
 pub fn find_gem_paths(project_dir: &Path) -> Vec<PathBuf> {
     // 1. Check .bundle/config for BUNDLE_PATH (vendored gems)
     if let Some(gem_root) = bundled_gem_path(project_dir) {
@@ -212,26 +222,16 @@ pub fn find_gem_paths(project_dir: &Path) -> Vec<PathBuf> {
         return paths;
     }
 
-    // 4. Last resort: shell out to `gem environment gempath` from the project
-    //    so shims and per-directory version files resolve like they would for
-    //    the project itself.
-    if let Ok(output) = std::process::Command::new("gem")
-        .args(["environment", "gempath"])
-        .current_dir(project_dir)
-        .output()
-    {
-        if output.status.success() {
-            let paths = parse_gem_environment_gempath(&String::from_utf8_lossy(&output.stdout));
-            if !paths.is_empty() {
-                return paths;
-            }
-        }
-    }
-
-    Vec::new()
+    // 4. Last resort: ask Ruby, which some distributions configure differently.
+    //    `gem environment gempath` prints the same but takes twice as long.
+    let script = "puts Gem.path.join(File::PATH_SEPARATOR)";
+    let output = crate::platforms::run_ruby(project_dir, &["-rrubygems", "-e", script]);
+    output
+        .map(|output| parse_gem_path(&output))
+        .unwrap_or_default()
 }
 
-fn parse_gem_environment_gempath(output: &str) -> Vec<PathBuf> {
+fn parse_gem_path(output: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for path in std::env::split_paths(output.trim()) {
         if !path.as_os_str().is_empty() && !paths.contains(&path) {
@@ -465,7 +465,7 @@ fn select_version_dir(versions_dir: &Path, spec: &str, name_prefix: &str) -> Opt
 /// Replicates rbenv's version resolution: RBENV_VERSION env → .ruby-version
 /// walking up from project_dir → ~/.rbenv/version (global default).
 fn probe_rbenv(project_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let rbenv_root = env_path("RBENV_ROOT").or_else(|| home.map(|h| h.join(".rbenv")))?;
+    let rbenv_root = rbenv_root(home)?;
     let versions_dir = rbenv_root.join("versions");
     if !versions_dir.is_dir() {
         return None;
@@ -480,6 +480,32 @@ fn probe_rbenv(project_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
         })
     })?;
     select_version_dir(&versions_dir, &version, "")
+}
+
+fn rbenv_root(home: Option<&Path>) -> Option<PathBuf> {
+    env_path("RBENV_ROOT").or_else(|| home.map(|h| h.join(".rbenv")))
+}
+
+fn asdf_data_dir(home: Option<&Path>) -> Option<PathBuf> {
+    env_path("ASDF_DATA_DIR").or_else(|| home.map(|h| h.join(".asdf")))
+}
+
+/// The Ruby that a version manager's `ruby` shim starts in the project.
+pub(crate) fn ruby_behind_shim(shim: &Path, project_dir: &Path) -> Option<PathBuf> {
+    let home = home_dir();
+    let home = home.as_deref();
+    let belongs_to =
+        |root: Option<PathBuf>| root.is_some_and(|root| shim.parent() == Some(&root.join("shims")));
+    let prefix = if belongs_to(rbenv_root(home)) {
+        probe_rbenv(project_dir, home)
+    } else if belongs_to(mise_data_dir(home)) {
+        probe_mise(project_dir, home)
+    } else if belongs_to(asdf_data_dir(home)) {
+        probe_asdf(project_dir, home)
+    } else {
+        None
+    };
+    Some(prefix?.join("bin").join("ruby"))
 }
 
 fn mise_data_dir(home: Option<&Path>) -> Option<PathBuf> {
@@ -608,10 +634,7 @@ fn parse_tool_versions_ruby(content: &str) -> Option<String> {
 /// Probe asdf installs (`<ASDF_DATA_DIR>/installs/ruby/<version>`), resolving
 /// the version from ASDF_RUBY_VERSION → nearest .tool-versions → ~/.tool-versions.
 fn probe_asdf(project_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let installs = env_path("ASDF_DATA_DIR")
-        .or_else(|| home.map(|h| h.join(".asdf")))?
-        .join("installs")
-        .join("ruby");
+    let installs = asdf_data_dir(home)?.join("installs").join("ruby");
     if !installs.is_dir() {
         return None;
     }
@@ -672,10 +695,10 @@ fn probe_path_ruby(home: Option<&Path>) -> Option<PathBuf> {
     if let Some(data) = mise_data_dir(home) {
         install_roots.push(data.join("installs").join("ruby"));
     }
-    if let Some(asdf) = env_path("ASDF_DATA_DIR").or_else(|| home.map(|h| h.join(".asdf"))) {
+    if let Some(asdf) = asdf_data_dir(home) {
         install_roots.push(asdf.join("installs").join("ruby"));
     }
-    if let Some(rbenv) = env_path("RBENV_ROOT").or_else(|| home.map(|h| h.join(".rbenv"))) {
+    if let Some(rbenv) = rbenv_root(home) {
         install_roots.push(rbenv.join("versions"));
     }
     if let Some(home) = home {
@@ -3495,11 +3518,11 @@ PLATFORMS
     }
 
     #[test]
-    fn parse_gem_environment_gempath_uses_platform_separator() {
+    fn parse_gem_path_uses_platform_separator() {
         let joined = std::env::join_paths(["/x/gems", "/y/gems", "/x/gems"]).unwrap();
         let output = format!("{}\n", joined.to_string_lossy());
         assert_eq!(
-            parse_gem_environment_gempath(&output),
+            parse_gem_path(&output),
             vec![PathBuf::from("/x/gems"), PathBuf::from("/y/gems")]
         );
     }

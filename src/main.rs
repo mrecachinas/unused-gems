@@ -57,8 +57,12 @@ impl BundleIndex {
                 if gem.source.is_some() || installed.contains_key(&gem.name) {
                     vendor.remove(&gem.name);
                 }
-                if !installed.contains_key(&gem.name) && !lock.artifacts(&gem.name).is_empty()
-                    && !matches!(gem.source, Some(types::GemSource::Path(_))) {
+                let locked = lock.artifacts(&gem.name);
+                if !installed.contains_key(&gem.name) && !locked.is_empty()
+                    && !matches!(gem.source, Some(types::GemSource::Path(_)))
+                    && !locked.iter().any(|artifact| {
+                        introspect::is_default_gem(gem_paths, &artifact.full_name(&gem.name))
+                    }) {
                     eprintln!(
                         "Warning: locked artifact for gem '{}' is not installed; falling back to curated metadata, heuristics and vendor/cache",
                         gem.name
@@ -317,44 +321,23 @@ fn main() {
         || locks
             .iter()
             .any(|(_, lock)| lock.has_platform_specific_registry_artifacts());
-    let runtime_platform = needs_runtime_platform.then(|| platforms::resolve_current_runtime(&dir));
-    let current_gem_platform = runtime_platform
-        .as_ref()
-        .and_then(platforms::RuntimePlatform::gem_platform);
-    // Declarations for other platforms never reach Bundler.require on this one.
-    if let Some(runtime_platform) = runtime_platform.as_ref() {
-        for gem in manifests.iter_mut().flatten() {
-            gem.retain_declarations_for_platform(runtime_platform.dsl_tokens());
-        }
-        if manifests.len() > 1 {
-            let active = |gem: &types::GemEntry| {
-                gem.platforms.is_empty()
-                    || gem
-                        .platforms
-                        .iter()
-                        .any(|p| runtime_platform.dsl_tokens().contains(p))
-            };
-            let active_names: HashSet<_> = manifests
-                .iter()
-                .flatten()
-                .filter(|g| active(g))
-                .map(|g| g.name.clone())
-                .collect();
-            for manifest in &mut manifests {
-                manifest.retain(|g| active(g) || !active_names.contains(&g.name));
-            }
-        }
-    }
     let path_gems: Vec<_> = manifests
         .iter()
         .flatten()
         .filter(|g| matches!(g.source, Some(types::GemSource::Path(_))))
         .cloned()
         .collect();
-    let ((indexes, installed_names), (mut scan_results, cache_updates)) = timed!(
+    // Asking Ruby for its platform or gem path can take longer than the walk.
+    let ((runtime_platform, (indexes, installed_names)), (mut scan_results, cache_updates)) = timed!(
         "concurrent_init",
         rayon::join(
             || {
+                let runtime_platform = needs_runtime_platform
+                    .then(|| timed!("resolve_platform", platforms::resolve_current_runtime(&dir)));
+                // Declarations for other platforms never reach Bundler.require on this one.
+                if let Some(runtime_platform) = &runtime_platform {
+                    drop_other_platforms(&mut manifests, runtime_platform.dsl_tokens());
+                }
                 let gem_paths = timed!("find_gem_paths", {
                     let mut paths = introspect::find_gem_paths(&dir);
                     for project in &project_dirs[1..] {
@@ -363,16 +346,14 @@ fn main() {
                     }
                     paths
                 });
-                timed!(
+                let gem_platform = runtime_platform
+                    .as_ref()
+                    .and_then(platforms::RuntimePlatform::gem_platform);
+                let bundle = timed!(
                     "build_gem_index",
-                    BundleIndex::build(
-                        &project_dirs,
-                        &gem_paths,
-                        &manifests,
-                        &locks,
-                        current_gem_platform
-                    )
-                )
+                    BundleIndex::build(&project_dirs, &gem_paths, &manifests, &locks, gem_platform)
+                );
+                (runtime_platform, bundle)
             },
             || {
                 timed!(
@@ -694,6 +675,28 @@ fn main() {
         _ => 0,
     };
     std::process::exit(exit_code);
+}
+
+/// Keep the declarations that apply to the current platform. A gem is only
+/// reported as platform-excluded when no Gemfile declares it for this one.
+fn drop_other_platforms(manifests: &mut [Vec<types::GemEntry>], tokens: &HashSet<String>) {
+    for gem in manifests.iter_mut().flatten() {
+        gem.retain_declarations_for_platform(tokens);
+    }
+    if manifests.len() > 1 {
+        let active = |gem: &types::GemEntry| {
+            gem.platforms.is_empty() || gem.platforms.iter().any(|p| tokens.contains(p))
+        };
+        let active_names: HashSet<_> = manifests
+            .iter()
+            .flatten()
+            .filter(|g| active(g))
+            .map(|g| g.name.clone())
+            .collect();
+        for manifest in manifests {
+            manifest.retain(|g| active(g) || !active_names.contains(&g.name));
+        }
+    }
 }
 
 /// Merge script/CI evidence into gem results.

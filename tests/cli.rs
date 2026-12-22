@@ -75,6 +75,84 @@ fn nested_gemfile_brings_its_own_scripts_config_and_bundle() {
 }
 
 #[test]
+fn locked_platform_and_default_gems_are_found() {
+    let project = tempfile::tempdir().unwrap();
+    let gem_home = tempfile::tempdir().unwrap();
+    write_files(
+        project.path(),
+        &[
+            ("Gemfile", "gem 'odd-db'\ngem 'json'\n"),
+            (
+                "Gemfile.lock",
+                "GEM\n  specs:\n    json (2.9.1)\n    odd-db (1.0.0-java)\n",
+            ),
+            ("app.rb", "JSON.parse('1')\nDatabaseThing.connect\n"),
+        ],
+    );
+    write_files(
+        gem_home.path(),
+        &[
+            (
+                "gems/odd-db-1.0.0-java/lib/odd-db.rb",
+                "module DatabaseThing; end\n",
+            ),
+            ("specifications/odd-db-1.0.0-java.gemspec", ""),
+            ("specifications/default/json-2.9.1.gemspec", ""),
+        ],
+    );
+    let output = unused_gems(project.path())
+        .args(["--output", "json"])
+        .env("GEM_HOME", gem_home.path())
+        .env("GEM_PATH", gem_home.path())
+        .env(
+            "UNUSED_GEMS_RUBY_RUNTIME",
+            "jruby|java|3.4.2|universal-java-21",
+        )
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn platform_of_an_installed_ruby_is_known_without_starting_it() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    // Neither `ruby` can run, so any answer comes from the install itself.
+    write_files(
+        home.path(),
+        &[
+            (".rbenv/shims/ruby", ""),
+            (".rbenv/version", "3.4.1\n"),
+            (".rbenv/versions/3.3.4/bin/ruby", ""),
+            (
+                ".rbenv/versions/3.3.4/lib/ruby/3.3.0/x86_64-linux/rbconfig.rb",
+                "",
+            ),
+        ],
+    );
+    write_files(
+        project.path(),
+        &[
+            (".ruby-version", "3.3.4\n"),
+            (
+                "Gemfile",
+                "gem 'current', platforms: :ruby_33\ngem 'other', platforms: :ruby_34\n",
+            ),
+        ],
+    );
+    for bin in [".rbenv/shims", ".rbenv/versions/3.3.4/bin"] {
+        let mut command = unused_gems(project.path());
+        command.env_clear().env("HOME", home.path());
+        command.env("PATH", home.path().join(bin));
+        let expected = [("current", "unused"), ("other", "platform_excluded")];
+        let expected = expected.map(|(name, status)| (name.to_string(), status.to_string()));
+        assert_eq!(statuses(&mut command), BTreeMap::from(expected), "{bin}");
+    }
+}
+
+#[test]
 fn extremely_nested_code_does_not_overflow_the_stack() {
     let nested = |open: &str, close: &str| {
         let depth = 2_500;
