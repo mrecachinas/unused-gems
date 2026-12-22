@@ -1,0 +1,7 @@
+aws-sdk-core: used
+aws-sdk-sns: used
+aws-sdk-sqs: unused
+google-cloud-storage: unused
+ostruct: used
+rubyzip: used
+stripe-ruby-mock: used

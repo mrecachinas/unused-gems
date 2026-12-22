@@ -249,6 +249,19 @@ pub enum Evidence {
     },
 }
 
+impl Evidence {
+    /// The file that contains the evidence.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Evidence::Require { file, .. }
+            | Evidence::Module { file, .. }
+            | Evidence::Script { file } => Some(file),
+            Evidence::DatabaseAdapter { source, .. } => Some(source),
+            Evidence::BundlerRequire => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct GemResult {
     pub status: GemStatus,

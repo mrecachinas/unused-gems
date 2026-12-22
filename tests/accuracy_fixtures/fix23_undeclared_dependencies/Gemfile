@@ -1,0 +1,10 @@
+source "https://rubygems.org"
+
+gem "rails", require: false
+gem "sentry-rails", require: false     # Sentry.init needs sentry-ruby
+gem "flatware-rspec", require: false   # CI runs flatware's command
+gem "derailed_benchmarks", require: false # benchmark/ips comes from benchmark-ips
+gem "responders", require: false       # actionpack is there because of rails
+gem "solargraph", require: false       # Backport is the app's own class
+gem "guard-rspec", require: false      # RSpec comes from rspec-rails
+gem "rspec-rails", require: false

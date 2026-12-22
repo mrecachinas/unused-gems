@@ -1270,16 +1270,16 @@ pub struct NamespaceClaims {
     modules: HashMap<String, Vec<String>>,
     /// Every gem name we know about (Gemfile, installed, known table).
     gem_names: HashSet<String>,
-    /// Proper name prefix ("google-cloud", "active_model") → number of gems
-    /// whose names start with it.
-    family_prefixes: HashMap<String, usize>,
-    gemfile_gems: HashSet<String>,
-    /// Direct lockfile dependencies per gem.
-    dependencies: HashMap<String, HashSet<String>>,
+    /// Proper name prefix ("google-cloud", "active_model") → gems whose names
+    /// start with it.
+    family_prefixes: HashMap<String, Vec<String>>,
+    /// Gemfile gem → its direct dependencies that the Gemfile doesn't declare.
+    undeclared_dependencies: HashMap<String, HashSet<String>>,
 }
 
 /// Constant names a gem is conventionally expected to own: its PascalCase
-/// name, its hyphen namespace (`aws-sdk-s3` → `Aws::Sdk::S3`) and curated names.
+/// name, its hyphen namespace (`rack-attack` → `Rack::Attack`), the service of
+/// an AWS SDK gem (`aws-sdk-s3` → `Aws::S3`) and curated names.
 pub fn own_module_forms(gem_name: &str) -> Vec<String> {
     let mut forms = vec![gem_name
         .split(['-', '_'])
@@ -1293,6 +1293,9 @@ pub fn own_module_forms(gem_name: &str) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join("::"),
         );
+    }
+    if let Some(service) = gem_name.strip_prefix("aws-sdk-") {
+        forms.push(format!("Aws::{}", capitalize_ascii(service)));
     }
     if let Some(known) = crate::known::module_names_for(gem_name) {
         forms.extend(known.iter().map(|name| name.to_string()));
@@ -1326,23 +1329,21 @@ fn own_require_roots(gem_name: &str) -> Vec<String> {
 }
 
 impl NamespaceClaims {
-    /// Build claims from the Gemfile's gems plus every installed gem name.
+    /// Build claims from the Gemfile's gems plus every other gem that can be
+    /// in the bundle: the locked ones, or the installed ones without a lockfile.
     /// Constants are also claimed for every gem in the curated known table.
     pub fn build<'a>(
         gemfile_gems: &'a [String],
-        installed_gems: impl IntoIterator<Item = &'a String>,
+        other_gems: impl IntoIterator<Item = &'a String>,
     ) -> Self {
-        let mut claims = NamespaceClaims {
-            gemfile_gems: gemfile_gems.iter().cloned().collect(),
-            ..NamespaceClaims::default()
-        };
+        let mut claims = NamespaceClaims::default();
         for gem in gemfile_gems {
             for root in own_require_roots(gem) {
                 push_owner(&mut claims.require_roots, root, gem);
             }
         }
         let mut all: HashSet<&str> = gemfile_gems.iter().map(String::as_str).collect();
-        all.extend(installed_gems.into_iter().map(String::as_str));
+        all.extend(other_gems.into_iter().map(String::as_str));
         all.extend(crate::known::MODULE_NAMES.iter().map(|(gem, _)| *gem));
         all.extend(crate::known::REQUIRE_PATHS.iter().map(|(gem, _)| *gem));
         for gem in all {
@@ -1350,33 +1351,33 @@ impl NamespaceClaims {
                 push_owner(&mut claims.modules, form.to_lowercase(), gem);
             }
             for prefix in proper_name_prefixes(gem) {
-                *claims.family_prefixes.entry(prefix).or_default() += 1;
+                push_owner(&mut claims.family_prefixes, prefix, gem);
             }
             claims.gem_names.insert(gem.to_string());
         }
         claims
     }
 
-    /// Record Gemfile.lock direct dependencies. A namespace owned by a gem's
-    /// own dependency that isn't declared in the Gemfile (factory_bot for
-    /// factory_bot_rails) is reachable only through that gem, so it still
-    /// counts as usage of it.
-    pub fn with_lock_dependencies(mut self, dependencies: &HashMap<String, Vec<String>>) -> Self {
-        self.dependencies = dependencies
-            .iter()
-            .map(|(gem, deps)| (gem.clone(), deps.iter().cloned().collect()))
-            .collect();
+    /// A gem doesn't share a namespace with the dependencies it brings in:
+    /// `Axe::Core` belongs to axe-core-rspec, which depends on axe-core-api.
+    pub fn with_dependencies(
+        mut self,
+        gemfile_gems: &[String],
+        dependencies: &HashMap<String, Vec<String>>,
+    ) -> Self {
+        for gem in gemfile_gems {
+            let undeclared = dependencies.get(gem).into_iter().flatten();
+            let undeclared = undeclared.filter(|name| !gemfile_gems.contains(name));
+            self.undeclared_dependencies
+                .insert(gem.clone(), undeclared.cloned().collect());
+        }
         self
     }
 
-    /// Whether `owner` should take credit for its namespace instead of `gem`.
-    fn is_foreign_owner(&self, owner: &str, gem: &str) -> bool {
-        owner != gem
-            && (self.gemfile_gems.contains(owner)
-                || !self
-                    .dependencies
-                    .get(gem)
-                    .is_some_and(|deps| deps.contains(owner)))
+    /// Gems that define a constant.
+    pub fn module_owners(&self, name: &str) -> &[String] {
+        let owners = self.modules.get(&name.to_lowercase());
+        owners.map(Vec::as_slice).unwrap_or_default()
     }
 
     /// True when `root` is claimed by a Gemfile gem other than `gem`.
@@ -1393,8 +1394,7 @@ impl NamespaceClaims {
         let mut candidate = lower.as_str();
         loop {
             if let Some(owners) = self.modules.get(candidate) {
-                return !owners.iter().any(|owner| owner == gem)
-                    && owners.iter().any(|owner| self.is_foreign_owner(owner, gem));
+                return !owners.iter().any(|owner| owner == gem);
             }
             match candidate.rfind("::") {
                 Some(idx) => candidate = &candidate[..idx],
@@ -1408,14 +1408,14 @@ impl NamespaceClaims {
     /// is itself a gem name or is shared with another gem (a gem family).
     pub fn is_shared_name_prefix(&self, prefix: &str, gem: &str) -> bool {
         if prefix != gem && self.gem_names.contains(prefix) {
-            return self.is_foreign_owner(prefix, gem);
+            return true;
         }
-        let own = usize::from(
-            self.gem_names.contains(gem) && proper_name_prefixes(gem).iter().any(|p| p == prefix),
-        );
-        self.family_prefixes
-            .get(prefix)
-            .is_some_and(|count| count.saturating_sub(own) > 0)
+        let own = self.undeclared_dependencies.get(gem);
+        self.family_prefixes.get(prefix).is_some_and(|family| {
+            family
+                .iter()
+                .any(|other| other != gem && !own.is_some_and(|own| own.contains(other)))
+        })
     }
 }
 
@@ -1619,25 +1619,25 @@ fn extract_quoted_strings(input: &str) -> Vec<String> {
         .collect()
 }
 
-/// Extract top-level module/class names from a gem's `lib/<gem>.rb` entry
-/// file(s) only. We deliberately skip nested files (`lib/<gem>/...`) because
-/// those tend to declare generic helper names (`Configuration`, `Error`,
+/// Extract top-level module/class names from the files an app requires: the
+/// conventional entry points of the gem's name (`lib/rack-attack.rb`,
+/// `lib/rack_attack.rb`, `lib/rack/attack.rb`, `lib/rack.rb`) and `entry_points`
+/// such as rubyzip's `zip`. We deliberately skip nested files (`lib/<gem>/...`)
+/// because those tend to declare generic helper names (`Configuration`, `Error`,
 /// `ClassMethods`, ...) that over-match against unrelated app code.
-///
-/// Discovery is restricted to the conventional entry-point file names:
-///   - `lib/<gem_name>.rb`
-///   - `lib/<gem_name with - replaced by _>.rb`
-///   - `lib/<first hyphen segment>.rb`
 ///
 /// Only top-level declarations count (parsed with ruby-prism, so nested or
 /// reopened classes such as hashie's `Hashie::Array` are ignored). Ruby
 /// core/stdlib constants (`Array`, `Integer`, `TCPSocket`, ...), generic helper
 /// names (see `GENERIC_MODULE_BLACKLIST`) and constants owned by another gem
-/// (e.g. `ActionView` reopened by rails-html-sanitizer) are filtered. The
-/// caller (main.rs) UNIONs this with the curated `KNOWN_MODULE_NAMES` table,
-/// so canonical names for popular gems are still preserved.
+/// (e.g. `ActionView` reopened by rails-html-sanitizer) are filtered. So are
+/// namespaces the gem only extends (`module Google; module Cloud; …` in
+/// google-cloud-storage). The caller (main.rs) UNIONs this with the curated
+/// `KNOWN_MODULE_NAMES` table, so canonical names for popular gems are still
+/// preserved.
 pub fn discover_gem_module_names(
     gem_name: &str,
+    entry_points: &[&str],
     gem_index: &HashMap<String, PathBuf>,
     claims: &NamespaceClaims,
 ) -> Vec<String> {
@@ -1650,26 +1650,28 @@ pub fn discover_gem_module_names(
         return Vec::new();
     }
 
-    let mut candidate_files: Vec<String> = Vec::with_capacity(3);
-    candidate_files.push(format!("{}.rb", gem_name));
-    let underscored = gem_name.replace('-', "_");
-    if underscored != gem_name {
-        candidate_files.push(format!("{}.rb", underscored));
-    }
-    if let Some(first) = gem_name.split('-').next() {
-        let first_rb = format!("{}.rb", first);
-        if !candidate_files.contains(&first_rb) {
-            candidate_files.push(first_rb);
+    let mut candidates = vec![
+        gem_name.to_string(),
+        gem_name.replace('-', "_"),
+        gem_name.replace('-', "/"),
+    ];
+    candidates.extend(gem_name.split('-').next().map(str::to_string));
+    candidates.extend(entry_points.iter().map(|path| require_stem(path)));
+    let mut files: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        let path = lib_dir.join(format!("{candidate}.rb"));
+        if files.len() < MAX_ENTRY_FILES && !files.contains(&path) && path.is_file() {
+            files.push(path);
         }
     }
 
-    let mut modules: HashSet<String> = HashSet::new();
-    for fname in &candidate_files {
-        let path = lib_dir.join(fname);
-        if !path.is_file() {
-            continue;
+    let mut modules = HashSet::new();
+    for path in &files {
+        for declaration in read_top_level_declarations(path) {
+            if !(declaration.is_namespace && is_name_prefix(&declaration.name, gem_name)) {
+                modules.insert(declaration.name);
+            }
         }
-        scan_rb_file_for_top_level_modules(&path, &mut modules);
     }
 
     let mut result: Vec<String> = modules
@@ -1778,14 +1780,39 @@ fn is_ruby_core_constant(name: &str) -> bool {
     RUBY_CORE_CONSTANTS.contains(&name.trim_start_matches("::"))
 }
 
-/// Largest entry file we parse for top-level declarations.
+fn require_stem(path: &str) -> String {
+    path.strip_suffix(".rb").unwrap_or(path).to_string()
+}
+
+/// Whether a constant is the namespace of the gem's first name segments:
+/// `Google` or `Google::Cloud` for google-cloud-storage.
+fn is_name_prefix(constant: &str, gem_name: &str) -> bool {
+    let normalize = |name: &str| {
+        let letters = name.chars().filter(|c| c.is_ascii_alphanumeric());
+        letters.collect::<String>().to_ascii_lowercase()
+    };
+    let constant = normalize(constant);
+    gem_name
+        .match_indices('-')
+        .any(|(end, _)| normalize(&gem_name[..end]) == constant)
+}
+
+/// Entry files we parse per gem, and the largest one.
+const MAX_ENTRY_FILES: usize = 8;
 const MAX_ENTRY_FILE_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Declaration {
+    name: String,
+    /// The module holds nothing but other modules and classes.
+    is_namespace: bool,
+}
 
 /// Parse a Ruby file with ruby-prism and collect its top-level `module` /
 /// `class` declarations (also inside top-level `if`/`unless`/`begin` blocks).
-fn scan_rb_file_for_top_level_modules(path: &Path, modules: &mut HashSet<String>) {
+fn read_top_level_declarations(path: &Path) -> Vec<Declaration> {
     let Ok(file) = std::fs::File::open(path) else {
-        return;
+        return Vec::new();
     };
     let Ok(source) = read_bounded(file, MAX_ENTRY_FILE_BYTES).or_else(|too_big| {
         if too_big {
@@ -1798,12 +1825,12 @@ fn scan_rb_file_for_top_level_modules(path: &Path, modules: &mut HashSet<String>
             Err(false)
         }
     }) else {
-        return;
+        return Vec::new();
     };
-    modules.extend(top_level_constant_decls(&source));
+    top_level_declarations(&source)
 }
 
-fn top_level_constant_decls(source: &[u8]) -> Vec<String> {
+fn top_level_declarations(source: &[u8]) -> Vec<Declaration> {
     let result = ruby_prism::parse(source);
     let mut out = Vec::new();
     if let Some(program) = result.node().as_program_node() {
@@ -1814,13 +1841,19 @@ fn top_level_constant_decls(source: &[u8]) -> Vec<String> {
     out
 }
 
-fn collect_top_level_decl(node: &ruby_prism::Node<'_>, depth: usize, out: &mut Vec<String>) {
-    let constant_path = if let Some(module) = node.as_module_node() {
-        Some(module.constant_path())
+fn collect_top_level_decl(node: &ruby_prism::Node<'_>, depth: usize, out: &mut Vec<Declaration>) {
+    let declaration = if let Some(module) = node.as_module_node() {
+        let body = module.body().and_then(|body| body.as_statements_node());
+        let is_namespace = body.is_some_and(|body| {
+            let mut nodes = body.body().iter();
+            nodes.all(|node| node.as_module_node().is_some() || node.as_class_node().is_some())
+        });
+        Some((module.constant_path(), is_namespace))
     } else {
-        node.as_class_node().map(|class| class.constant_path())
+        node.as_class_node()
+            .map(|class| (class.constant_path(), false))
     };
-    if let Some(constant_path) = constant_path {
+    if let Some((constant_path, is_namespace)) = declaration {
         let name = String::from_utf8_lossy(constant_path.location().as_slice())
             .trim()
             .trim_start_matches("::")
@@ -1830,7 +1863,7 @@ fn collect_top_level_decl(node: &ruby_prism::Node<'_>, depth: usize, out: &mut V
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
         {
-            out.push(name);
+            out.push(Declaration { name, is_namespace });
         }
         return;
     }
@@ -2973,24 +3006,21 @@ PLATFORMS
     }
 
     #[test]
-    fn namespace_claims_credit_undeclared_dependencies() {
-        let gemfile = vec!["factory_bot_rails".to_string()];
-        let deps = HashMap::from([(
-            "factory_bot_rails".to_string(),
-            vec!["factory_bot".to_string(), "railties".to_string()],
+    fn namespace_claims_ignore_dependencies_the_gem_brings_in() {
+        let dependencies = HashMap::from([(
+            "axe-core-rspec".to_string(),
+            vec!["axe-core-api".to_string()],
         )]);
-        let claims =
-            NamespaceClaims::build(&gemfile, std::iter::empty()).with_lock_dependencies(&deps);
-        assert!(!claims.module_owned_by_other("FactoryBot", "factory_bot_rails"));
-        assert!(!claims.is_shared_name_prefix("factory_bot", "factory_bot_rails"));
-        assert!(claims.module_owned_by_other("ActionView", "factory_bot_rails"));
-
-        // Once factory_bot is declared in the Gemfile it takes the credit.
-        let gemfile = vec!["factory_bot_rails".to_string(), "factory_bot".to_string()];
-        let claims =
-            NamespaceClaims::build(&gemfile, std::iter::empty()).with_lock_dependencies(&deps);
-        assert!(claims.module_owned_by_other("FactoryBot", "factory_bot_rails"));
-        assert!(claims.is_shared_name_prefix("factory_bot", "factory_bot_rails"));
+        let api = "axe-core-api".to_string();
+        let shared = |gemfile: &[&str]| {
+            let gemfile: Vec<String> = gemfile.iter().map(|name| name.to_string()).collect();
+            NamespaceClaims::build(&gemfile, [&api])
+                .with_dependencies(&gemfile, &dependencies)
+                .is_shared_name_prefix("axe-core", "axe-core-rspec")
+        };
+        assert!(!shared(&["axe-core-rspec"]));
+        assert!(shared(&["axe-core-rspec", "axe-core-api"]));
+        assert!(shared(&["axe-core-rspec", "axe-core-capybara"]));
     }
 
     // ── discover_gem_module_names ──
@@ -3037,7 +3067,7 @@ PLATFORMS
         let index = build_gem_index(&[dir.path().to_path_buf()]);
         let gemfile: Vec<String> = index.keys().cloned().collect();
         let claims = NamespaceClaims::build(&gemfile, index.keys());
-        let names = |gem: &str| discover_gem_module_names(gem, &index, &claims);
+        let names = |gem: &str| discover_gem_module_names(gem, &[], &index, &claims);
         assert_eq!(names("hashie"), vec!["Hashie"]);
         assert_eq!(names("abbrev"), vec!["Abbrev"]);
         assert_eq!(names("parallel"), vec!["Parallel"]);
@@ -3056,7 +3086,7 @@ PLATFORMS
         std::fs::write(lib_dir.join("mygem.rb"), "module MyGem\nend\n").unwrap();
 
         let index = build_gem_index(&[dir.path().to_path_buf()]);
-        let modules = discover_gem_module_names("mygem", &index, &NamespaceClaims::default());
+        let modules = discover_gem_module_names("mygem", &[], &index, &NamespaceClaims::default());
         assert!(modules.contains(&"MyGem".to_string()));
     }
 
@@ -3075,7 +3105,7 @@ PLATFORMS
 
         let index = build_gem_index(&[dir.path().to_path_buf()]);
         let modules =
-            discover_gem_module_names("google-cloud", &index, &NamespaceClaims::default());
+            discover_gem_module_names("google-cloud", &[], &index, &NamespaceClaims::default());
         assert!(modules.contains(&"Google::Cloud".to_string()));
     }
 
@@ -3094,7 +3124,7 @@ PLATFORMS
         std::fs::write(sub_dir.join("core.rb"), "class MyGem::Core\nend\n").unwrap();
 
         let index = build_gem_index(&[dir.path().to_path_buf()]);
-        let modules = discover_gem_module_names("mygem", &index, &NamespaceClaims::default());
+        let modules = discover_gem_module_names("mygem", &[], &index, &NamespaceClaims::default());
         assert!(modules.is_empty());
     }
 
@@ -3109,7 +3139,7 @@ PLATFORMS
         let sub_dir = lib_dir.join("mygem");
         std::fs::create_dir_all(&sub_dir).unwrap();
         std::fs::write(lib_dir.join("mygem.rb"), "module MyGem\nend\n").unwrap();
-        // A sibling top-level rb file that is NOT the gem entry — must be ignored.
+        // A sibling top-level rb file only counts as a known entry point.
         std::fs::write(lib_dir.join("unrelated.rb"), "module Unrelated\nend\n").unwrap();
         std::fs::write(
             sub_dir.join("base.rb"),
@@ -3118,8 +3148,45 @@ PLATFORMS
         .unwrap();
 
         let index = build_gem_index(&[dir.path().to_path_buf()]);
-        let modules = discover_gem_module_names("mygem", &index, &NamespaceClaims::default());
+        let modules = discover_gem_module_names("mygem", &[], &index, &NamespaceClaims::default());
         assert_eq!(modules, vec!["MyGem".to_string()]);
+        let modules =
+            discover_gem_module_names("mygem", &["unrelated"], &index, &NamespaceClaims::default());
+        assert_eq!(modules, ["MyGem", "Unrelated"]);
+    }
+
+    #[test]
+    fn discover_module_names_drops_namespaces_the_gem_only_extends() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, source) in [
+            (
+                "google-cloud-storage-1.0.0/lib/google-cloud-storage.rb",
+                "module Google\n  module Cloud\n    def self.storage; end\n  end\nend\n",
+            ),
+            (
+                "sentry-ruby-1.0.0/lib/sentry-ruby.rb",
+                "module Sentry\n  class Error; end\n  def self.init; end\nend\n",
+            ),
+            (
+                "database_cleaner-core-1.0.0/lib/database_cleaner/core.rb",
+                "module DatabaseCleaner\n  VERSION = '1'\nend\n",
+            ),
+            (
+                "stripe-1.0.0/lib/stripe.rb",
+                "module Stripe\n  class Charge; end\nend\n",
+            ),
+        ] {
+            let path = dir.path().join("gems").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let index = build_gem_index(&[dir.path().to_path_buf()]);
+        let names =
+            |gem: &str| discover_gem_module_names(gem, &[], &index, &NamespaceClaims::default());
+        assert!(names("google-cloud-storage").is_empty());
+        assert_eq!(names("sentry-ruby"), ["Sentry"]);
+        assert_eq!(names("database_cleaner-core"), ["DatabaseCleaner"]);
+        assert_eq!(names("stripe"), ["Stripe"]);
     }
 
     #[test]
@@ -3134,7 +3201,7 @@ PLATFORMS
 
         let index = build_gem_index(&[dir.path().to_path_buf()]);
         let modules =
-            discover_gem_module_names("google-cloud", &index, &NamespaceClaims::default());
+            discover_gem_module_names("google-cloud", &[], &index, &NamespaceClaims::default());
         assert!(modules.contains(&"GoogleCloud".to_string()));
     }
 
@@ -3149,7 +3216,8 @@ PLATFORMS
         std::fs::write(lib_dir.join("aws.rb"), "module Aws\nend\n").unwrap();
 
         let index = build_gem_index(&[dir.path().to_path_buf()]);
-        let modules = discover_gem_module_names("aws-sdk-s3", &index, &NamespaceClaims::default());
+        let modules =
+            discover_gem_module_names("aws-sdk-s3", &[], &index, &NamespaceClaims::default());
         assert!(modules.contains(&"Aws".to_string()));
     }
 
@@ -3169,7 +3237,7 @@ PLATFORMS
         .unwrap();
 
         let index = build_gem_index(&[dir.path().to_path_buf()]);
-        let modules = discover_gem_module_names("mygem", &index, &NamespaceClaims::default());
+        let modules = discover_gem_module_names("mygem", &[], &index, &NamespaceClaims::default());
         assert!(modules.contains(&"MyGem".to_string()));
         assert!(!modules.contains(&"Configuration".to_string()));
         assert!(!modules.contains(&"Error".to_string()));
@@ -3193,7 +3261,7 @@ PLATFORMS
         .unwrap();
 
         let index = build_gem_index(&[dir.path().to_path_buf()]);
-        let modules = discover_gem_module_names("mygem", &index, &NamespaceClaims::default());
+        let modules = discover_gem_module_names("mygem", &[], &index, &NamespaceClaims::default());
         // Only top-level scanned; version.rb is not.
         assert_eq!(modules, vec!["MyGem".to_string()]);
     }
@@ -3203,7 +3271,8 @@ PLATFORMS
     #[test]
     fn discover_module_names_missing_gem() {
         let index = HashMap::new();
-        let modules = discover_gem_module_names("nonexistent", &index, &NamespaceClaims::default());
+        let modules =
+            discover_gem_module_names("nonexistent", &[], &index, &NamespaceClaims::default());
         assert!(modules.is_empty());
     }
 
@@ -3214,7 +3283,7 @@ PLATFORMS
         std::fs::create_dir_all(gems_dir.join("mygem-1.0.0")).unwrap();
 
         let index = build_gem_index(&[dir.path().to_path_buf()]);
-        let modules = discover_gem_module_names("mygem", &index, &NamespaceClaims::default());
+        let modules = discover_gem_module_names("mygem", &[], &index, &NamespaceClaims::default());
         assert!(modules.is_empty());
     }
 

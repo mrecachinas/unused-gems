@@ -8,8 +8,8 @@ use rayon::prelude::*;
 
 use unused_gems::types::GemStatus;
 use unused_gems::{
-    adapters, cache, diff, gemfile, ignore, introspect, known, lockfile, matcher, output,
-    platforms, scanner, scripts, types,
+    adapters, cache, dependencies, diff, gemfile, ignore, introspect, known, lockfile, matcher,
+    output, platforms, scanner, scripts, types,
 };
 
 /// Exit codes: 0 = no unused gems, 1 = unused gems found, 2 = fatal error.
@@ -40,7 +40,7 @@ impl BundleIndex {
         manifests: &[Vec<types::GemEntry>],
         locks: &[(PathBuf, lockfile::Lockfile)],
         platform: Option<&str>,
-    ) -> (Vec<BundleIndex>, Vec<String>) {
+    ) -> (Vec<BundleIndex>, introspect::ArtifactCandidates) {
         let (registry, cached) = rayon::join(
             || introspect::installed_candidates(gem_paths),
             || introspect::vendor_candidates(project_dirs),
@@ -71,7 +71,7 @@ impl BundleIndex {
             }
             BundleIndex { names, installed, vendor }
         }).collect();
-        (indexes, registry.names().cloned().collect())
+        (indexes, registry)
     }
 }
 
@@ -328,7 +328,7 @@ fn main() {
         .cloned()
         .collect();
     // Asking Ruby for its platform or gem path can take longer than the walk.
-    let ((runtime_platform, (indexes, installed_names)), (mut scan_results, cache_updates)) = timed!(
+    let ((runtime_platform, (indexes, registry)), (mut scan_results, cache_updates)) = timed!(
         "concurrent_init",
         rayon::join(
             || {
@@ -373,6 +373,9 @@ fn main() {
             },
         )
     );
+    let current_gem_platform = runtime_platform
+        .as_ref()
+        .and_then(platforms::RuntimePlatform::gem_platform);
     let mut gems = if manifests.len() == 1 {
         manifests.pop().unwrap()
     } else {
@@ -389,9 +392,14 @@ fn main() {
     if !cli.quiet {
         eprintln!("Found {} gem(s) in Gemfile", gems.len());
     }
+    let gem_names: Vec<_> = gems.iter().map(|g| g.name.clone()).collect();
     let config_evidence = timed!(
         "scan_rails_config",
-        scan_rails_config(&scan_results, &gems, adapter_overrides)
+        scan_rails_config(
+            &scan_results,
+            gem_names.iter().chain(lockfile.dependencies().keys()),
+            adapter_overrides
+        )
     );
 
     // Apply cache updates from the walk
@@ -407,9 +415,14 @@ fn main() {
     }
 
     // 2b+3. Script scanning || resolve require paths (concurrent)
-    let gem_names: Vec<_> = gems.iter().map(|g| g.name.clone()).collect();
-    let namespace_claims = introspect::NamespaceClaims::build(&gem_names, &installed_names)
-        .with_lock_dependencies(lockfile.dependencies());
+    // Unrelated installed gems own nothing in a locked bundle.
+    let bundled: Vec<&String> = if lockfile.dependencies().is_empty() {
+        registry.names().collect()
+    } else {
+        lockfile.dependencies().keys().collect()
+    };
+    let namespace_claims = introspect::NamespaceClaims::build(&gem_names, bundled)
+        .with_dependencies(&gem_names, lockfile.dependencies());
     let (script_refs, _) = timed!(
         "scripts+resolve",
         rayon::join(
@@ -459,24 +472,7 @@ fn main() {
                 detailed
             )
         );
-        for found in &config_evidence {
-            if scan_results.file_is_owned_by(&found.source, &found.gem) {
-                continue;
-            }
-            if let Some(result) = results.get_mut(&found.gem) {
-                result.status = GemStatus::Used;
-                if !detailed {
-                    continue;
-                }
-                result.evidence.push(types::Evidence::DatabaseAdapter {
-                    adapter: found.adapter.clone(),
-                    kind: found.kind.to_string(),
-                    source: found.source.clone(),
-                });
-                result.files.push(found.source.clone());
-            }
-        }
-
+        merge_config_evidence(&mut results, &config_evidence, &scan_results, detailed);
         merge_script_refs(&mut results, &script_refs, &scan_results, detailed);
         results
     };
@@ -556,6 +552,42 @@ fn main() {
         });
         break;
     }
+
+    // 6. A dependency that only one gem brings in proves that gem is needed.
+    timed!("match_dependencies", {
+        let candidates = undeclared_dependencies(&results, &lockfile, &namespace_claims);
+        let mut names: Vec<_> = candidates.iter().map(|(_, name)| name.clone()).collect();
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            let installed = registry.select_declared(&names, &lockfile, current_gem_platform);
+            let mut entries = gems.clone();
+            entries.par_extend(names.par_iter().map(|name| {
+                let mut gem = types::GemEntry {
+                    name: name.clone(),
+                    ..types::GemEntry::default()
+                };
+                gem.require_paths = resolve_require_paths(&gem, &installed, &namespace_claims);
+                let constants_count = candidates.iter().any(|(gem, dependency)| {
+                    dependency == name && dependencies::is_related(gem, name)
+                });
+                if constants_count {
+                    gem.module_names = resolve_module_names(&gem, &installed, &namespace_claims);
+                }
+                gem
+            }));
+            let indices: Vec<_> = (gems.len()..entries.len()).collect();
+            let mut found = matcher::match_subset(&entries, &indices, &scan_results, true);
+            merge_config_evidence(&mut found, &config_evidence, &scan_results, true);
+            let commands =
+                scripts::resolve_commands(&names, &installed, &scan_results.script_files);
+            merge_script_refs(&mut found, &commands, &scan_results, true);
+            for (gem, dependency) in &candidates {
+                let result = results.get_mut(gem).expect("candidates come from results");
+                credit_dependency(result, &found[dependency], &scan_results);
+            }
+        }
+    });
 
     if !cli.quiet {
         eprintln!(
@@ -699,6 +731,78 @@ fn drop_other_platforms(manifests: &mut [Vec<types::GemEntry>], tokens: &HashSet
     }
 }
 
+/// Undeclared dependencies whose use proves that a gem without evidence of its
+/// own is needed, as (gem, dependency).
+fn undeclared_dependencies(
+    results: &HashMap<String, types::GemResult>,
+    lockfile: &lockfile::Lockfile,
+    claims: &introspect::NamespaceClaims,
+) -> Vec<(String, String)> {
+    let needed = results
+        .iter()
+        .filter(|(_, result)| result.status != GemStatus::Unused)
+        .map(|(name, _)| name.as_str());
+    let declared = results.keys().map(String::as_str);
+    let providers = dependencies::Providers::new(declared, needed, lockfile.dependencies());
+    results
+        .iter()
+        .filter(|(_, result)| result.status != GemStatus::Used)
+        .flat_map(|(gem, _)| {
+            let dependencies = providers.only_through(gem, claims);
+            dependencies
+                .into_iter()
+                .map(|name| (gem.clone(), name.to_string()))
+        })
+        .collect()
+}
+
+/// Turn the evidence for an undeclared dependency into evidence for the gem
+/// that brings it in, except in files of the gem itself.
+fn credit_dependency(
+    result: &mut types::GemResult,
+    dependency: &types::GemResult,
+    scan_results: &types::ScanResults,
+) {
+    let related = dependencies::is_related(&result.gem.name, &dependency.gem.name);
+    for evidence in &dependency.evidence {
+        let Some(file) = evidence.file() else {
+            continue;
+        };
+        let counts = related || !matches!(evidence, types::Evidence::Module { .. });
+        if counts && !scan_results.file_is_owned_by(file, &result.gem.name) {
+            result.status = GemStatus::Used;
+            result.files.push(file.to_string());
+            result.evidence.push(evidence.clone());
+        }
+    }
+}
+
+/// Merge evidence from Rails configuration into gem results.
+fn merge_config_evidence(
+    results: &mut HashMap<String, types::GemResult>,
+    config_evidence: &[ConfigEvidence],
+    scan_results: &types::ScanResults,
+    detailed: bool,
+) {
+    for found in config_evidence {
+        if scan_results.file_is_owned_by(&found.source, &found.gem) {
+            continue;
+        }
+        if let Some(result) = results.get_mut(&found.gem) {
+            result.status = GemStatus::Used;
+            if !detailed {
+                continue;
+            }
+            result.evidence.push(types::Evidence::DatabaseAdapter {
+                adapter: found.adapter.clone(),
+                kind: found.kind.to_string(),
+                source: found.source.clone(),
+            });
+            result.files.push(found.source.clone());
+        }
+    }
+}
+
 /// Merge script/CI evidence into gem results.
 fn merge_script_refs(
     results: &mut HashMap<String, types::GemResult>,
@@ -769,39 +873,29 @@ fn resolve_module_names(
     gem_index: &std::collections::HashMap<String, std::path::PathBuf>,
     claims: &introspect::NamespaceClaims,
 ) -> Vec<String> {
-    let discovered = introspect::discover_gem_module_names(&gem.name, gem_index, claims);
-
-    // Static known module names for gems where PascalCase heuristic fails
-    let mut names = Vec::new();
-
-    // Always include discovered names from the installed gem (if any).
-    for n in &discovered {
-        names.push(n.clone());
-    }
-
-    // Lookup known module names — merge with discovered (do not replace).
-    if let Some(known) = known::module_names_for(gem.name.as_str()) {
-        for n in known {
-            names.push(n.to_string());
-        }
-    }
-
-    // Always also emit heuristic PascalCase variants
-    let pascal = gem
-        .name
-        .split(&['-', '_'][..])
-        .map(capitalize)
-        .collect::<String>();
-    names.push(pascal);
+    // `require: "stripe_mock"` names an entry point like the gem's own files do.
+    let declared = gem.declarations.iter().flat_map(|gem| &gem.require_paths);
+    let roots = gem.require_paths.iter().filter(|path| !path.contains('/'));
+    let entry_points: Vec<&str> = declared.clone().chain(roots).map(String::as_str).collect();
+    let mut names =
+        introspect::discover_gem_module_names(&gem.name, &entry_points, gem_index, claims);
+    names.extend(introspect::own_module_forms(&gem.name));
+    let camelize = |path: &String| {
+        let segments = path.split('/');
+        let names = segments.map(|part| part.split(['-', '_']).map(capitalize).collect::<String>());
+        names.collect::<Vec<_>>().join("::")
+    };
+    names.extend(
+        declared
+            .map(camelize)
+            .filter(|name| !name.is_empty() && !claims.module_owned_by_other(name, &gem.name)),
+    );
     if gem.name.contains('-') {
-        // Full hyphen-split namespace: e.g. "aws-sdk-s3" → "Aws::Sdk::S3"
         let segments: Vec<String> = gem
             .name
             .split('-')
             .map(|p| p.split('_').map(capitalize).collect::<String>())
             .collect();
-        let ns = segments.join("::");
-        names.push(ns);
 
         // Proper-prefix variants from 2 segments (e.g. "Some::Unknown"). The
         // bare 1-segment prefix ("Aws") is never emitted, and a prefix is
@@ -854,15 +948,15 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-fn scan_rails_config(
+fn scan_rails_config<'a>(
     scan: &types::ScanResults,
-    gems: &[types::GemEntry],
+    gem_names: impl IntoIterator<Item = &'a String>,
     overrides: &adapters::AdapterOverrides,
 ) -> Vec<ConfigEvidence> {
     let mut found = scan_database_adapters(scan, overrides);
     found.extend(scan_cable_adapters(scan, overrides));
     found.extend(scan_storage_adapters(scan, overrides));
-    found.extend(scan_rails_settings(scan, gems, overrides));
+    found.extend(scan_rails_settings(scan, gem_names, overrides));
     found.extend(scan_implicit_drivers(scan));
     found
 }
@@ -1089,18 +1183,22 @@ fn scan_storage_adapters(
 
 /// Settings in config/application.rb, environments and initializers that name a
 /// gem: cache stores, mail delivery methods, queue adapters and `config.<gem>`.
-fn scan_rails_settings(
+fn scan_rails_settings<'a>(
     scan: &types::ScanResults,
-    gems: &[types::GemEntry],
+    gem_names: impl IntoIterator<Item = &'a String>,
     overrides: &adapters::AdapterOverrides,
 ) -> Vec<ConfigEvidence> {
     use types::RailsFact::*;
-    let named = |setting: &str| -> Vec<String> {
-        let gems = gems.iter().map(|gem| &gem.name);
-        gems.filter(|gem| adapters::setting_names_gem(setting, gem))
-            .cloned()
-            .collect()
-    };
+    let mut gems_by_setting: HashMap<String, Vec<String>> = HashMap::new();
+    for gem in gem_names {
+        for setting in adapters::gem_settings(gem) {
+            gems_by_setting
+                .entry(setting)
+                .or_default()
+                .push(gem.clone());
+        }
+    }
+    let named = |setting: &str| gems_by_setting.get(setting).cloned().unwrap_or_default();
     let mut found = Vec::new();
     for (file, fact) in &scan.rails {
         let (kind, adapter, gems) = match fact {
@@ -1750,7 +1848,7 @@ config.active_storage.service = :amazon
 
     /// Gem → adapter for everything Rails configuration loads, given a Gemfile.
     fn rails_config_gems(dir: &Path, gemfile: &[&str]) -> HashMap<String, String> {
-        let gems: Vec<_> = gemfile.iter().map(|name| gem(name, &[])).collect();
+        let gems: Vec<_> = gemfile.iter().map(|name| name.to_string()).collect();
         let found = scan_rails_config(&walk(dir), &gems, &adapters::AdapterOverrides::default());
         found.into_iter().map(|e| (e.gem, e.adapter)).collect()
     }
@@ -1851,7 +1949,7 @@ config.active_storage.service = :amazon
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
         }
-        let gems: Vec<_> = gemfile.iter().map(|name| gem(name, &[])).collect();
+        let gems: Vec<_> = gemfile.iter().map(|name| name.to_string()).collect();
         let overrides = adapters::AdapterOverrides::default();
         let mut found: Vec<_> = scan_rails_config(&walk(tmp.path()), &gems, &overrides)
             .into_iter()

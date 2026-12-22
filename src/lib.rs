@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod cache;
+pub mod dependencies;
 pub mod diff;
 pub mod gemfile;
 pub mod ignore;

@@ -238,6 +238,7 @@ pub const MODULE_NAMES: &[(&str, &[&str])] = &[
         "database_cleaner-active_record",
         &["DatabaseCleaner::ActiveRecord"],
     ),
+    ("database_cleaner-core", &["DatabaseCleaner"]),
     ("database_cleaner-redis", &["DatabaseCleaner::Redis"]),
     ("delayed_job", &["Delayed::Job", "DelayedJob"]),
     ("devise", &["Devise"]),
@@ -267,11 +268,15 @@ pub const MODULE_NAMES: &[(&str, &[&str])] = &[
     ("mail", &["Mail"]),
     ("mini_magick", &["MiniMagick"]),
     ("mini_portile2", &["MiniPortile"]),
+    ("mutex_m", &["Mutex_m"]),
     ("mysql2", &["Mysql2"]),
     ("net-http-persistent", &["Net::HTTP::Persistent"]),
     ("nokogiri", &["Nokogiri"]),
+    ("observer", &["Observable"]),
     ("omniauth", &["OmniAuth"]),
     ("omniauth-oauth2", &["OmniAuth::Strategies::OAuth2"]),
+    ("opentelemetry-api", &["OpenTelemetry"]),
+    ("ostruct", &["OpenStruct"]),
     ("pagy", &["Pagy"]),
     ("parallel", &["Parallel"]),
     ("parallel_tests", &["ParallelTests"]),
@@ -288,7 +293,7 @@ pub const MODULE_NAMES: &[(&str, &[&str])] = &[
     ("redis", &["Redis"]),
     ("resque", &["Resque"]),
     ("rest-client", &["RestClient"]),
-    ("rspec-core", &["RSpec::Core"]),
+    ("rspec-core", &["RSpec", "RSpec::Core"]),
     ("rspec-expectations", &["RSpec::Expectations"]),
     ("rspec-mocks", &["RSpec::Mocks"]),
     ("rspec-rails", &["RSpec::Rails"]),
@@ -303,6 +308,7 @@ pub const MODULE_NAMES: &[(&str, &[&str])] = &[
     ("sassc-embedded", &["SassC"]),
     ("sassc-rails", &["SassC::Rails"]),
     ("searchkick", &["Searchkick"]),
+    ("sentry-ruby", &["Sentry"]),
     ("shoulda-context", &["Shoulda::Context"]),
     ("shoulda-matchers", &["Shoulda::Matchers"]),
     ("sidekiq", &["Sidekiq"]),
@@ -331,6 +337,108 @@ pub fn module_names_for(gem_name: &str) -> Option<&'static [&'static str]> {
     MODULE_NAMES
         .iter()
         .find_map(|(name, values)| (*name == gem_name).then_some(*values))
+}
+
+/// Gems that Ruby ships. Code can use their constants without any gem in the
+/// Gemfile, so they never prove that a gem depending on them is needed.
+const STDLIB_GEMS: &[&str] = &[
+    "abbrev",
+    "base64",
+    "benchmark",
+    "bigdecimal",
+    "bundler",
+    "cgi",
+    "cmath",
+    "csv",
+    "date",
+    "dbm",
+    "delegate",
+    "did_you_mean",
+    "digest",
+    "drb",
+    "e2mmap",
+    "english",
+    "erb",
+    "error_highlight",
+    "etc",
+    "fcntl",
+    "fiddle",
+    "fileutils",
+    "find",
+    "forwardable",
+    "getoptlong",
+    "io-console",
+    "io-nonblock",
+    "io-wait",
+    "ipaddr",
+    "irb",
+    "json",
+    "logger",
+    "matrix",
+    "monitor",
+    "mutex_m",
+    "net-ftp",
+    "net-http",
+    "net-imap",
+    "net-pop",
+    "net-protocol",
+    "net-smtp",
+    "nkf",
+    "observer",
+    "open-uri",
+    "open3",
+    "openssl",
+    "optparse",
+    "ostruct",
+    "pathname",
+    "pp",
+    "prettyprint",
+    "prime",
+    "prism",
+    "pstore",
+    "psych",
+    "racc",
+    "rake",
+    "rdoc",
+    "readline",
+    "reline",
+    "resolv",
+    "resolv-replace",
+    "rexml",
+    "rinda",
+    "ripper",
+    "rss",
+    "ruby2_keywords",
+    "scanf",
+    "sdbm",
+    "securerandom",
+    "set",
+    "shell",
+    "shellwords",
+    "singleton",
+    "stringio",
+    "strscan",
+    "sync",
+    "syntax_suggest",
+    "syslog",
+    "tempfile",
+    "thread",
+    "thwait",
+    "time",
+    "timeout",
+    "tmpdir",
+    "tracer",
+    "tsort",
+    "un",
+    "uri",
+    "weakref",
+    "webrick",
+    "yaml",
+    "zlib",
+];
+
+pub fn is_stdlib_gem(gem_name: &str) -> bool {
+    STDLIB_GEMS.binary_search(&gem_name).is_ok()
 }
 
 #[cfg(test)]
@@ -370,6 +478,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stdlib_gems_are_sorted_for_binary_search() {
+        assert!(STDLIB_GEMS.is_sorted());
+        assert!(is_stdlib_gem("json") && !is_stdlib_gem("minitest"));
     }
 
     fn assert_valid_table(table: &[(&str, &[&str])]) {

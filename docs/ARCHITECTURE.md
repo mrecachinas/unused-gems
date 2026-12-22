@@ -42,9 +42,9 @@ flowchart TD
     MERGE --> LAZY{"Unresolved<br/>gems?"}
     LAZY -- yes --> MOD["Discover module names<br/>+ vendor/cache file listing"] --> ROOTS{"New require roots?"}
     ROOTS -- yes --> M1
-    ROOTS -- no --> M2["Re-match unresolved"]
+    ROOTS -- no --> M2["Re-match unresolved"] --> DEPS["Credit gems for dependencies<br/>only they bring in<br/><i>dependencies.rs</i>"]
     LAZY -- no --> FIN
-    M2 --> FIN["Apply platform filter<br/>+ .unused_gems.yml ignores<br/><i>ignore.rs</i>"]
+    DEPS --> FIN["Apply platform filter<br/>+ .unused_gems.yml ignores<br/><i>ignore.rs</i>"]
     FIN --> OUT{"--diff?"}
     OUT -- yes --> DIFF["Compare to baseline<br/><i>diff.rs</i>"]
     OUT -- no --> PRINT["text / json / github / SARIF<br/><i>output.rs</i>"]
@@ -65,7 +65,8 @@ All modules live flat under `src/` and are function-based (no traits). They are 
 | `lockfile.rs` | `Gemfile.lock` / `gems.locked` parsing, locked versions, transitive dependency counts |
 | `platforms.rs` | Bundler platform tokens, current runtime platform resolution and RubyGems' platform matching |
 | `introspect.rs` | Locating installed gems, require paths, module names, namespace ownership, vendor/cache |
-| `known.rs` | Curated require paths and module names for gems that heuristics get wrong |
+| `known.rs` | Curated require paths and module names for gems that heuristics get wrong; gems that Ruby ships |
+| `dependencies.rs` | Which undeclared dependencies prove that a declared gem is needed |
 | `scanner.rs` | Parallel directory walk and hand-rolled byte scanners for Ruby, ERB, Haml, Slim, YAML |
 | `cache.rs` | Bincode per-file scan cache (`.unused_gems_cache`) |
 | `scripts.rs` | Gem executables in Rake, shell, Make, Docker, Procfile, CI YAML, Lefthook and mise tasks |
@@ -78,9 +79,10 @@ All modules live flat under `src/` and are function-based (no traits). They are 
 
 ```mermaid
 flowchart LR
-    main --> gemfile & lockfile & platforms & introspect & scanner & matcher & ignore & output & diff
+    main --> gemfile & lockfile & platforms & introspect & scanner & matcher & dependencies & ignore & output & diff
     lockfile --> gemfile & platforms
     introspect --> known & lockfile
+    dependencies --> introspect & known
     scanner --> cache & scripts & rails_config
     scripts --> introspect & lockfile
     ignore --> adapters
@@ -158,7 +160,9 @@ flowchart TD
     X -- yes --> U
     X -- no --> MN{"module name<br/>referenced?<br/>(lazy)"}
     MN -- yes --> U
-    MN -- no --> BR{"auto-required by<br/>Bundler.require?"}
+    MN -- no --> DEP{"dependency only it<br/>brings in is used?"}
+    DEP -- yes --> U
+    DEP -- no --> BR{"auto-required by<br/>Bundler.require?"}
     BR -- yes --> B[bundler_required]
     BR -- no --> N[unused]
 
@@ -271,11 +275,19 @@ Other folders are **namespace extensions** whose files are listed individually. 
 
 Module names are the union of:
 
-1. top-level declarations in `lib/<gem>.rb` (parsed with ruby-prism),
-2. `known::MODULE_NAMES`,
-3. PascalCase heuristics.
+1. top-level declarations in the gem's entry points (parsed with ruby-prism): files named after the gem, its other `lib/*.rb` files such as rubyzip's `lib/zip.rb`, and the Gemfile's `require:` paths. A module that only holds other modules and spells the start of the gem's name (`module Google; module Cloud; …`) is a namespace the gem extends, so it is left out;
+2. `known::MODULE_NAMES`;
+3. names derived from the gem's name (`rack-attack` → `Rack::Attack`, `aws-sdk-sns` → `Aws::SNS`) and from a `require:` path (`stripe_mock` → `StripeMock`).
 
-`NamespaceClaims` then removes constants owned by another gem (Gemfile, installed or known table; longest prefix wins) or shared by a family (e.g. `Google::Cloud`), except namespaces of undeclared direct lockfile dependencies. Ruby core/stdlib constants are never evidence.
+`NamespaceClaims` then removes constants owned by another gem (Gemfile, lockfile or known table; longest prefix wins) or shared by a family (e.g. `Google::Cloud`). Without a lockfile, installed gems take its place. Ruby core constants are never discovered as evidence.
+
+### Undeclared dependencies
+
+With only `sentry-rails` in the Gemfile, `Sentry.init` refers to `sentry-ruby`, which is in the bundle because of it. For gems that have no evidence of their own, `dependencies.rs` looks at each direct dependency in the lockfile that isn't declared. It is matched like any other gem, and its evidence counts for the declared gem unless something else explains it:
+
+- another gem that is used, or loaded by `Bundler.require`, brings in the same dependency or another gem with the same constants. `ActionController::Base` says nothing about `responders`, because `rails` provides actionpack anyway;
+- Ruby ships the dependency (`json`, `logger`);
+- the evidence is a constant and the two gems' names have no distinctive word in common. `Parser` is more likely the app's own class than a sign that `rubocop` is used. Requires, commands and settings count regardless.
 
 ## Source scanning
 

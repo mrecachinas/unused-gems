@@ -1,0 +1,9 @@
+source "https://rubygems.org"
+
+gem "rubyzip", require: false                      # Zip
+gem "stripe-ruby-mock", require: "stripe_mock"     # StripeMock
+gem "aws-sdk-core", require: false                 # Aws.config
+gem "aws-sdk-sns", require: false                  # Aws::SNS
+gem "aws-sdk-sqs", require: false
+gem "ostruct", require: false                      # OpenStruct
+gem "google-cloud-storage", require: false         # Google is the app's own
