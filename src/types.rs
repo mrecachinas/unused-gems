@@ -157,15 +157,24 @@ pub struct FileResult {
     pub modules: Vec<String>,
     pub bundler_groups: Vec<String>,
     pub bundler_require_all: bool,
-    /// Active Storage services selected by config settings or attachment declarations.
-    pub storage_services: Vec<String>,
     pub rails: Vec<RailsFact>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// A Rails setting or test driver that names a gem without requiring it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum RailsFact {
     CacheStore(String),
+    /// Capybara or system test driver.
     Driver(String),
+    /// Active Storage service selected by `config.active_storage.service` (one
+    /// fact per possible value) or an attachment's `service:` option.
+    StorageService(String),
+    /// `config.active_storage.service` is only known at run time.
+    DynamicStorageService,
+    DeliveryMethod(String),
+    QueueAdapter(String),
+    /// First segment of a nested setting: `lograge` in `config.lograge.enabled`.
+    Namespace(String),
 }
 
 #[derive(Debug, Default)]
@@ -180,8 +189,6 @@ pub struct ScanResults {
     pub rails: Vec<(String, RailsFact)>,
     /// Rails YAML is parsed with project-specific overrides, never stored on disk.
     pub config_files: HashMap<String, String>,
-    /// Active Storage services selected by config settings or attachment declarations.
-    pub storage_services: HashSet<String>,
 }
 
 impl ScanResults {

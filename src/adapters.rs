@@ -70,7 +70,7 @@ fn url_scheme(value: &str) -> Option<&str> {
     valid.then_some(scheme)
 }
 
-fn string_literals(source: &str) -> Vec<&str> {
+pub fn string_literals(source: &str) -> Vec<&str> {
     let mut literals = Vec::new();
     let mut rest = source;
     while let Some(start) = rest.find(['"', '\'']) {
@@ -123,6 +123,29 @@ pub fn cache_gem(store: &str, overrides: &AdapterOverrides) -> Option<String> {
         // Built-in stores: memory_store, file_store, null_store.
         _ => None,
     })
+}
+
+/// Whether a Rails setting that names its gem refers to `gem`: a mail delivery
+/// method, an Active Job queue adapter or a `config.<name>` namespace. Gems use
+/// their own name (`:letter_opener`, `config.lograge`), usually without the
+/// `rails` part (`:postmark` from postmark-rails, `config.semantic_logger`).
+pub fn setting_names_gem(setting: &str, gem: &str) -> bool {
+    let known: &[&str] = match setting {
+        // Built into Rails, but also the names of unrelated gems.
+        "async" | "console" | "file" | "i18n" | "inline" | "logger" | "middleware" | "test"
+        | "x" => return false,
+        "assets" => &["sprockets-rails", "propshaft"],
+        "mailgun" => &["mailgun-ruby"],
+        "mission_control" => &["mission_control-jobs"],
+        "sass" => &["sassc-rails"],
+        "ses" | "ses_v2" => &["aws-actionmailer-ses", "aws-sdk-rails"],
+        _ => &[],
+    };
+    let name = gem.replace('-', "_").to_ascii_lowercase();
+    known.contains(&gem)
+        || name == setting
+        || name.strip_suffix("_rails") == Some(setting)
+        || name.strip_prefix("rails_") == Some(setting)
 }
 
 #[cfg(test)]
@@ -215,6 +238,28 @@ mod tests {
             cable_gem("solid_cable", &overrides),
             Some("solid_cable".into())
         );
+    }
+
+    #[test]
+    fn settings_name_gems_without_their_rails_affix() {
+        for (setting, gem) in [
+            ("letter_opener", "letter_opener"),
+            ("web_console", "web-console"),
+            ("postmark", "postmark-rails"),
+            ("factory_bot", "factory_bot_rails"),
+            ("semantic_logger", "rails_semantic_logger"),
+            ("ses_v2", "aws-actionmailer-ses"),
+        ] {
+            assert!(setting_names_gem(setting, gem), "{setting} -> {gem}");
+        }
+        for (setting, gem) in [
+            ("letter_opener", "letter_opener_web"),
+            ("i18n", "rails-i18n"),
+            ("async", "async"),
+            ("logger", "logger"),
+        ] {
+            assert!(!setting_names_gem(setting, gem), "{setting} -> {gem}");
+        }
     }
 
     #[test]

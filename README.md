@@ -27,7 +27,7 @@ flowchart LR
     R["require 'foo'"] --> M
     C["Foo::Bar constant"] --> M
     S["bundle exec foo<br/>in scripts & CI"] --> M
-    A["Rails config<br/>(database, cable,<br/>storage, cache,<br/>system tests)"] --> M
+    A["Rails config<br/>(database, storage,<br/>cache, mailer, queue,<br/>config.gem, …)"] --> M
     B["Bundler.require<br/>(active group)"] --> M
     M -- yes --> U[✅ used]
     M -- no --> X[❌ unused]
@@ -147,7 +147,7 @@ adapters:
     custom_cache_store: custom-cache-gem
 ```
 
-Common database, cable, storage, cache and system-test drivers are recognised out of the box; see [Rails configuration evidence](docs/ARCHITECTURE.md#rails-configuration-evidence).
+Common database, cable, storage, cache, mail, queue and system-test settings are recognised out of the box; see [Rails configuration evidence](docs/ARCHITECTURE.md#rails-configuration-evidence).
 
 ## Gem statuses
 

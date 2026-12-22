@@ -29,9 +29,7 @@ flowchart TD
     J1 --> IDX["Find gem paths +<br/>build gem index<br/><i>introspect.rs</i>"]
     J1 --> VC["Index vendor/cache<br/>.gem files"]
     J1 --> SCAN["Walk & scan source tree<br/><i>scanner.rs</i>"]
-    SCAN --> CFG["Resolve database, cable, cache<br/>and system test drivers"]
-
-    SCAN --> ST["Resolve storage.yml services<br/>(incl. Mirror recursion)"]
+    SCAN --> CFG["Resolve Rails config<br/>(YAML adapters, storage services,<br/>settings, test drivers)"]
     IDX --> J2{{"rayon::join"}}
     SCAN --> J2
     J2 --> SCR["Resolve command words<br/><i>scripts.rs</i>"]
@@ -40,7 +38,6 @@ flowchart TD
     RP --> M1["Match requires<br/><i>matcher.rs</i>"]
     M1 --> MERGE["Merge config + script evidence"]
     CFG --> MERGE
-    ST --> MERGE
     SCR --> MERGE
 
     MERGE --> LAZY{"Unresolved<br/>gems?"}
@@ -73,6 +70,7 @@ All modules live flat under `src/` and are function-based (no traits). They are 
 | `scanner.rs` | Parallel directory walk and hand-rolled byte scanners for Ruby, ERB, Haml, Slim, YAML |
 | `cache.rs` | Bincode per-file scan cache (`.unused_gems_cache`) |
 | `scripts.rs` | Gem executables in Rake, shell, Make, Docker, Procfile, CI YAML, Lefthook and mise tasks |
+| `rails_config.rs` | Settings in `config/application.rb`, environments and initializers that name a gem |
 | `adapters.rs` | Built-in and user-provided Rails adapter → gem mappings |
 | `matcher.rs` | Turns scan results into evidence-backed `GemResult`s |
 | `ignore.rs` | `.unused_gems.yml` loading |
@@ -84,14 +82,14 @@ flowchart LR
     main --> gemfile & lockfile & platforms & introspect & scanner & matcher & ignore & output & diff
     lockfile --> gemfile
     introspect --> known & lockfile
-    scanner --> cache & scripts
+    scanner --> cache & scripts & rails_config
     scripts --> introspect & lockfile
     ignore --> adapters
     diff --> output
     output --> lockfile
 ```
 
-Most modules also share `types`. The Rails config scanners (`database.yml`, `cable.yml`, cache store, storage and system tests) currently live in `main.rs` and use the mappings from `adapters.rs`.
+Most modules also share `types`. `rails_config.rs` reads Ruby settings during the walk; `scan_rails_config` in `main.rs` combines them with the Rails YAML files and turns both into evidence with the mappings from `adapters.rs`.
 
 ## Data model
 
@@ -124,8 +122,7 @@ classDiagram
         bundler_require_all
         script_files
         config_files
-        rails
-        storage_services
+        rails: Vec~RailsFact~
     }
     class GemResult {
         status: GemStatus
@@ -310,7 +307,7 @@ flowchart LR
     UP --> SAVE["save: prune unvisited entries,<br/>write temp file + rename"]
 ```
 
-Cache entries hold requires, constants, Bundler groups, storage service names, cache stores and system test drivers. Validation uses change time and size on Unix, modification time, size and a content fingerprint elsewhere. Workers borrow immutable entries and mark visits with an atomic flag. Bump `CACHE_VERSION` in `cache.rs` whenever entry contents change. Collect new per-file facts in `scan_file_bytes_with` and expose them through `FileResult`/`ScanResults`. The walker also collects Rails YAML and script command words on each run; raw configuration and script bodies are not persisted in the cache.
+Cache entries hold requires, constants, Bundler groups and Rails facts (settings, attachment services and test drivers). Validation uses change time and size on Unix, modification time, size and a content fingerprint elsewhere. Workers borrow immutable entries and mark visits with an atomic flag. Bump `CACHE_VERSION` in `cache.rs` whenever entry contents change. Collect new per-file facts in `scan_file_bytes_with` and expose them through `FileResult`/`ScanResults`. The walker also collects Rails YAML and script command words on each run; raw configuration and script bodies are not persisted in the cache.
 
 ## Script and CI detection
 
@@ -335,13 +332,21 @@ A formatter class (`--format RspecJunitFormatter`) counts as a reference to that
 
 ## Rails configuration evidence
 
+Rails loads many gems because of a setting, without any require or constant. Configuration counts at any depth, like requires do, so monorepo apps and an engine's `spec/dummy` are covered. **Settings** below means Ruby code in `config/application.rb`, `config/environments/` and `config/initializers/`.
+
 | Kind | Source | Notes |
 |---|---|---|
-| `database` | `config/database.yml` | Built-in adapters incl. `postgis`, `sqlserver`, `oracle_enhanced`, `cockroachdb` (credit adapter gem **and** driver); static `url:` schemes and literal `ENV.fetch("DATABASE_URL", "…")` defaults; unknown adapters fall back to `<adapter>` or `activerecord-<adapter>-adapter` |
-| `cable` | `config/cable.yml` | `async`/`inline`/`test` credit nothing |
-| `storage` | `config/storage.yml(.erb)` | Only services actually selected in `config/application.rb`, `config/environments/*.rb` or attachment `service:` options. YAML aliases/merge keys supported; `Mirror` recursively credits `primary` and `mirrors` with cycle protection; `Disk`/`Mirror` credit nothing |
-| `cache` | `config/application.rb`, `config/environments/*.rb` | `memory_store`/`file_store`/`null_store` credit nothing |
-| `system_test` | Files referencing `ActionDispatch::SystemTestCase` or `Capybara` | `ActionDispatch::SystemTestCase` credits `capybara`; `driven_by :selenium`, `Capybara.default_driver`/`javascript_driver = :selenium_*`, `:cuprite`, … credit the driver gem |
+| `database` | `config/database.yml(.erb)` | Built-in adapters incl. `postgis`, `sqlserver`, `oracle_enhanced`, `cockroachdb` (credit adapter gem **and** driver); `url:` schemes; literal defaults in ERB such as `ENV.fetch("DB_ADAPTER", "postgresql")`; unknown adapters fall back to `<adapter>` or `activerecord-<adapter>-adapter` |
+| `cable` | `config/cable.yml(.erb)` | `async`/`inline`/`test` credit nothing |
+| `storage` | `config/storage.yml(.erb)` | Services selected by `config.active_storage.service` or an attachment's `service:` option. A setting only known at run time (`ENV.fetch("SERVICE", "local").to_sym`) can select any service of that app, so all of them count. YAML aliases/merge keys supported; `Mirror` recursively credits `primary` and `mirrors`; `Disk`/`Mirror` credit nothing |
+| `cache` | `config.cache_store` in settings | `memory_store`/`file_store`/`null_store` credit nothing |
+| `mailer` | `delivery_method` in settings | The declared gem with that name: `:letter_opener`, `:postmark` (postmark-rails) |
+| `queue` | `queue_adapter` in settings | Likewise: `:good_job`, `:sidekiq` |
+| `setting` | `config.<name>.…` in settings | Namespaces that a gem's railtie adds: `config.lograge`, `config.web_console`, `config.factory_bot` (factory_bot_rails) |
+| `file_watcher` | `ActiveSupport::EventedFileUpdateChecker` | Credits `listen` |
+| `system_test` | Files referencing `ActionDispatch::SystemTestCase` or `Capybara` | `ActionDispatch::SystemTestCase` credits `capybara`; `driven_by :selenium`, `Capybara.default_driver`/`javascript_driver = :selenium_*`, `Capybara::Selenium::Driver`, `:cuprite`, … credit the driver gem |
+
+Settings are read from the Prism AST. Conditional values (`ENV["S3"] ? :amazon : :local`) count for every branch, and `config` must be Rails' own: a block parameter, as in `Devise.setup do |config|`, isn't.
 
 Custom mappings come from the `adapters:` section of `.unused_gems.yml`. In JSON this evidence has `"type": "database_adapter"` (kept for compatibility) plus `kind` and `source`.
 

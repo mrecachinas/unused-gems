@@ -19,10 +19,9 @@ Set `BENCH=1` to log per-step timing via the `timed!` macro in main.rs.
 ```
 Parse Gemfile (ruby-prism AST)
   → [parallel] Build gem index + Scan source tree (rayon::join)
-  → Scan storage adapters (config/storage.yml + config selections/attachment `service:` names from the walk; recursively resolve Mirrors)
+  → Resolve Rails config (database/cable/storage YAML + settings, attachment services and drivers collected during the walk)
   → Resolve require_paths per gem (parallel, multi-layer heuristics)
   → Match gem usage against scan results
-  → Scan database adapters (config/database.yml)
   → Scan scripts (Makefile, Dockerfile, CI configs)
   → [lazy] Only unresolved gems: discover module names (+ vendor/cache listing for uninstalled gems) → re-match
   → Apply ignore file (.unused_gems.yml)
@@ -37,6 +36,7 @@ Parse Gemfile (ruby-prism AST)
 - `scanner.rs` — hand-rolled byte scanners (memchr/SIMD), no per-file regex
 - `introspect.rs` — discovers require paths and module names from installed gems or vendor/cache tarballs
 - `matcher.rs` — matches gems to scan results, produces evidence-backed results
+- `rails_config.rs` — reads settings that name a gem (`RailsFact`: storage service, cache store, delivery method, queue adapter, `config.<gem>`) from `config/application.rb`, environments and initializers via Prism, at any depth. Only Rails' own `config` counts, never a block parameter. `main.rs::scan_rails_config` turns the facts and Rails YAML files into evidence
 - `scripts.rs` — `script_kind` classifies a file (`ScriptKind`), then a per-format reader feeds `CommandParser` (Rakefile/`*.rake`, shell, Make, Docker, Compose, Procfile, CI YAML parsed with serde_yaml, Lefthook, mise TOML). Only gem executables in command position count (`bundle exec` also behind unknown wrappers); they map to gems via installed gemspecs, a curated table and `-`/`_` normalisation
 
 ## Key Conventions
@@ -47,7 +47,7 @@ Parse Gemfile (ruby-prism AST)
 - Byte-level scanning with `memchr::memmem::Finder` instead of regex in hot paths (scanner.rs)
 - `once_cell::sync::Lazy` for static regex and lookup table initialization
 - `rayon` for parallelism: `rayon::join()` for concurrent stages, `par_iter()` for batch operations
-- Bincode file cache keyed by mtime (nanosecond precision) + size to skip re-scanning unchanged files; entries hold everything a file contributes (requires, its unique constant names, bundler groups, config/attachment storage services), unvisited entries are pruned on save, and the file is written atomically (temp file + rename). Bump `CACHE_VERSION` when entry contents change
+- Bincode file cache keyed by mtime (nanosecond precision) + size to skip re-scanning unchanged files; entries hold everything a file contributes (requires, its unique constant names, bundler groups, Rails facts), unvisited entries are pruned on save, and the file is written atomically (temp file + rename). Bump `CACHE_VERSION` when entry contents change
 - Never re-read source files outside the walker: collect new per-file facts in `scan_file_bytes_with` and expose them via `FileResult`/`ScanResults`
 - Per-file dedup (borrowed `&[u8]` sets) before touching thread-wide maps; lexer memo caches (`LexCache`) keep malformed input linear
 
