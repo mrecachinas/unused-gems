@@ -282,7 +282,9 @@ Module names are the union of:
 - Parallel walk via the `ignore` crate; generated sources are scanned even when gitignored.
 - Symlinks are followed; loops are skipped.
 - `vendor`, `tmp`, `log`, `coverage`, `pkg` and `doc` are skipped at the top of the scan root and of each analyzed Gemfile's directory; `.git`, `.bundle`, `node_modules` and `vendor/bundle` anywhere.
-- `--skip-dirs` entries match directory names, or root-relative paths when they contain a separator (`app/legacy`). This includes Rails configuration. The walker excludes installation directories under each project's configured bundle path, and reports unreadable sources on stderr.
+- `--skip-dirs` entries match directory names, or root-relative paths when they contain a separator (`app/legacy`). This includes Rails configuration. Unreadable sources are reported on stderr.
+- Installed gems aren't application code: the walker skips each project's configured bundle path and any gem home inside the project (`GEM_HOME=.gems`, direnv's `.direnv/ruby`), recognized by its `gems/` and `specifications/` directories.
+- Active Storage's upload directories (`storage/ab/`) are skipped in apps with a `config/storage.yml`. Extensionless files are opened to look for a Ruby shebang, except for digests, UUIDs and other storage keys.
 
 ### Byte scanners
 

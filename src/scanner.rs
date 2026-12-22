@@ -89,6 +89,26 @@ const DEFAULT_SKIP_DIRS: &[&str] = &[
 
 const SKIP_DIRS_AT_ANY_DEPTH: &[&str] = &[".bundle", "node_modules", ".git"];
 
+/// Whether RubyGems created this directory: installed gems aren't application
+/// code when GEM_HOME is inside the project (`.gems`, direnv's `.direnv/ruby`).
+fn is_gem_home_dir(path: &Path, name: &str) -> bool {
+    const GEM_HOME_DIRS: &[&str] = &[
+        "bin",
+        "build_info",
+        "bundler",
+        "cache",
+        "doc",
+        "extensions",
+        "gems",
+        "plugins",
+        "specifications",
+    ];
+    GEM_HOME_DIRS.contains(&name)
+        && path
+            .parent()
+            .is_some_and(|home| home.join("gems").is_dir() && home.join("specifications").is_dir())
+}
+
 // ── Hand-rolled byte scanners (memchr + manual parsing) ──────────────────────
 
 #[inline]
@@ -3133,6 +3153,15 @@ pub fn scan_source_tree_with_options(
             }
         }
     }
+    // Active Storage keeps uploads in `storage/ab/cd/<key>`.
+    let upload_dirs: Vec<PathBuf> = std::iter::once(dir)
+        .chain(nested_projects.iter().map(PathBuf::as_path))
+        .filter(|project| {
+            let config = project.join("config");
+            config.join("storage.yml").is_file() || config.join("storage.yml.erb").is_file()
+        })
+        .map(|project| project.join("storage"))
+        .collect();
     // `apps/shop/`, as it starts the rule paths of the files inside.
     let project_prefixes: Vec<String> = nested_projects
         .iter()
@@ -3179,6 +3208,18 @@ pub fn scan_source_tree_with_options(
                         .and_then(Path::file_name)
                         .is_some_and(|parent| parent == "vendor");
                 if is_vendor_bundle {
+                    return false;
+                }
+                if entry.depth() > 1 && is_gem_home_dir(entry.path(), &name) {
+                    return false;
+                }
+                let is_key_prefix =
+                    name.len() == 2 && name.bytes().all(|b| b.is_ascii_alphanumeric());
+                if is_key_prefix
+                    && upload_dirs
+                        .iter()
+                        .any(|dir| entry.path().parent() == Some(dir.as_path()))
+                {
                     return false;
                 }
                 let is_builtin = DEFAULT_SKIP_DIRS.contains(&name.as_ref());
@@ -3638,9 +3679,9 @@ const NON_SCRIPT_FILENAMES: &[&str] = &[
 
 /// Cheap name filter applied before opening an extensionless file to look for
 /// a Ruby shebang: skips dotfiles (`.keep`, `.gitkeep`), all-caps docs
-/// (`LICENSE`, `README`, `VERSION`) and well-known non-script names.
+/// (`LICENSE`, `README`, `VERSION`), storage keys and well-known non-script names.
 fn may_be_ruby_script_name(name: &[u8]) -> bool {
-    if name.is_empty() || name[0] == b'.' {
+    if name.is_empty() || name[0] == b'.' || is_storage_key(name) {
         return false;
     }
     let all_caps = name
@@ -3650,6 +3691,22 @@ fn may_be_ruby_script_name(name: &[u8]) -> bool {
         return false;
     }
     !NON_SCRIPT_FILENAMES.iter().any(|f| f.as_bytes() == name)
+}
+
+/// Digests, random keys and UUIDs that name uploads, caches and git objects.
+/// Projects can hold many thousands of them.
+fn is_storage_key(name: &[u8]) -> bool {
+    let digits = name.iter().filter(|b| b.is_ascii_digit()).count();
+    let is_key = name.len() >= 24
+        && name
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let is_uuid = name.len() == 36
+        && name.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    digits >= 3 && (is_key || is_uuid)
 }
 
 // (FileContent enum removed — plain read() is faster for single sequential reads)
@@ -5333,6 +5390,15 @@ require 'real_regex'
         assert!(may_be_ruby_script_name(b"console"));
         assert!(!may_be_ruby_script_name(b".keep"));
         assert!(!may_be_ruby_script_name(b"CHANGELOG"));
+        assert!(may_be_ruby_script_name(b"backfill-2024-01-05-orders"));
+        assert!(may_be_ruby_script_name(b"regeneratethumbnailcache"));
+        for key in [
+            "8w3k0vy2tq7ljx1zc5nd9m4rgb6h",
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            "123e4567-e89b-12d3-a456-426614174000",
+        ] {
+            assert!(!may_be_ruby_script_name(key.as_bytes()), "{key}");
+        }
     }
 
     #[test]
@@ -5505,6 +5571,39 @@ require 'data_only'
         let (results, _) = scan_source_tree(dir.path(), &default_skip_dirs(), cache);
         assert!(results.requires.contains_key("visible"));
         assert!(!results.requires.contains_key("hidden"));
+    }
+
+    #[test]
+    fn installed_gems_and_uploads_inside_the_project_are_not_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, name) in [
+            (".gems/gems/foo-1.0.0/lib/foo.rb", "hidden"),
+            (".gems/bundler/gems/bar-abc1234/lib/bar.rb", "hidden"),
+            (".gems/specifications/foo-1.0.0.gemspec", "hidden"),
+            (".direnv/ruby/gems/foo-1.0.0/lib/foo.rb", "hidden"),
+            (".direnv/ruby/specifications/foo-1.0.0.gemspec", "hidden"),
+            ("config/storage.yml", ""),
+            ("storage/xt/ap/upload.rb", "hidden"),
+            ("storage/seeds/load.rb", "storage_code"),
+            ("lib/storage/s3/client.rb", "nested_storage_code"),
+            ("engines/gems/local.rb", "gems_without_specifications"),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("require '{name}'\n")).unwrap();
+        }
+        let cache = Arc::new(crate::cache::FileCache::disabled());
+        let (results, _) = scan_source_tree(dir.path(), &default_skip_dirs(), cache);
+        let mut requires: Vec<_> = results.requires.into_keys().collect();
+        requires.sort();
+        assert_eq!(
+            requires,
+            [
+                "gems_without_specifications",
+                "nested_storage_code",
+                "storage_code"
+            ]
+        );
     }
 
     #[test]
