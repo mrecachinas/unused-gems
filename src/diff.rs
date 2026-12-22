@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::path::Path;
 
 use crate::types::GemResult;
@@ -124,9 +125,12 @@ fn status(value: &Option<String>) -> &str {
 }
 
 pub fn print_diff_text(report: &DiffReport) {
+    crate::output::print_report(|out| write_diff_text(out, report));
+}
+
+fn write_diff_text(out: &mut dyn Write, report: &DiffReport) -> io::Result<()> {
     if report.is_empty() {
-        println!("No changes since baseline.");
-        return;
+        return writeln!(out, "No changes since baseline.");
     }
     let sections: [(&str, &Vec<Change>); 5] = [
         ("🆕 Newly unused", &report.newly_unused),
@@ -139,54 +143,62 @@ pub fn print_diff_text(report: &DiffReport) {
         if changes.is_empty() {
             continue;
         }
-        println!("{} ({})", title, changes.len());
-        println!();
+        writeln!(out, "{} ({})", title, changes.len())?;
+        writeln!(out)?;
         for c in changes.iter() {
             match index {
-                0 | 4 => println!("  {}  (was: {})", c.name, status(&c.previous_status)),
-                1 => println!("  {}  (now: {})", c.name, status(&c.status)),
-                2 => println!(
+                0 | 4 => writeln!(out, "  {}  (was: {})", c.name, status(&c.previous_status))?,
+                1 => writeln!(out, "  {}  (now: {})", c.name, status(&c.status))?,
+                2 => writeln!(
+                    out,
                     "  {}  {} → {}",
                     c.name,
                     status(&c.previous_status),
                     status(&c.status)
-                ),
-                _ => println!("  {}  ({})", c.name, status(&c.status)),
+                )?,
+                _ => writeln!(out, "  {}  ({})", c.name, status(&c.status))?,
             }
         }
-        println!();
+        writeln!(out)?;
     }
+    Ok(())
 }
 
 pub fn print_diff_json(report: &DiffReport) {
-    let envelope = serde_json::json!({
+    crate::output::print_json(&serde_json::json!({
         "schema_version": "1",
         "diff": report,
         "new_unused_count": report.new_unused_count(),
-    });
-    println!("{}", serde_json::to_string_pretty(&envelope).unwrap());
+    }));
 }
 
 /// Emit a GitHub warning annotation for each gem that is newly unused.
 pub fn print_diff_github(report: &DiffReport, results: &HashMap<String, GemResult>, dir: &Path) {
-    let line_nums = crate::output::gemfile_line_numbers(dir);
+    crate::output::print_report(|out| write_diff_github(out, report, results, dir));
+}
+
+fn write_diff_github(
+    out: &mut dyn Write,
+    report: &DiffReport,
+    results: &HashMap<String, GemResult>,
+    dir: &Path,
+) -> io::Result<()> {
+    let locations = crate::output::Locations::new(dir);
     for c in report.new_unused() {
-        let location = crate::output::annotation_location(&crate::output::gem_location(
-            results.get(&c.name),
-            &c.name,
-            dir,
-            &line_nums,
-        ));
+        let location =
+            crate::output::annotation_location(&locations.of(results.get(&c.name), &c.name));
         let msg = match &c.previous_status {
             Some(prev) => format!("Gem '{}' became unused (was: {})", c.name, prev),
             None => format!("Newly added gem '{}' appears unused", c.name),
         };
-        println!(
+        writeln!(
+            out,
             "::warning {}::{}",
             location,
             crate::output::escape_data(&msg)
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

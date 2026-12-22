@@ -38,6 +38,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # `--version` and SARIF report the Cargo.toml version.
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error file=Cargo.toml::Tag $GITHUB_REF_NAME does not match version $version"
+            exit 1
+          fi
+        shell: bash
+
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
