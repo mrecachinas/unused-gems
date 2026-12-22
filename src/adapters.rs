@@ -127,27 +127,40 @@ pub fn cache_gem(store: &str, overrides: &AdapterOverrides) -> Option<String> {
     })
 }
 
-/// Whether a Rails setting that names its gem refers to `gem`: a mail delivery
-/// method, an Active Job queue adapter or a `config.<name>` namespace. Gems use
-/// their own name (`:letter_opener`, `config.lograge`), usually without the
-/// `rails` part (`:postmark` from postmark-rails, `config.semantic_logger`).
-pub fn setting_names_gem(setting: &str, gem: &str) -> bool {
-    let known: &[&str] = match setting {
-        // Built into Rails, but also the names of unrelated gems.
-        "async" | "console" | "file" | "i18n" | "inline" | "logger" | "middleware" | "test"
-        | "x" => return false,
-        "assets" => &["sprockets-rails", "propshaft"],
-        "mailgun" => &["mailgun-ruby"],
-        "mission_control" => &["mission_control-jobs"],
-        "sass" => &["sassc-rails"],
-        "ses" | "ses_v2" => &["aws-actionmailer-ses", "aws-sdk-rails"],
+/// Rails settings that refer to a gem by name: a mail delivery method, an
+/// Active Job queue adapter or a `config.<name>` namespace. Gems use their own
+/// name (`:letter_opener`, `config.lograge`), usually without the `rails` part
+/// (`:postmark` from postmark-rails, `config.semantic_logger`).
+pub fn gem_settings(gem: &str) -> Vec<String> {
+    // Built into Rails, but also the names of unrelated gems.
+    const BUILTIN: &[&str] = &[
+        "async",
+        "console",
+        "file",
+        "i18n",
+        "inline",
+        "logger",
+        "middleware",
+        "test",
+        "x",
+    ];
+    let known: &[&str] = match gem {
+        "aws-actionmailer-ses" | "aws-sdk-rails" => &["ses", "ses_v2"],
+        "mailgun-ruby" => &["mailgun"],
+        "mission_control-jobs" => &["mission_control"],
+        "propshaft" | "sprockets-rails" => &["assets"],
+        "sassc-rails" => &["sass"],
         _ => &[],
     };
     let name = gem.replace('-', "_").to_ascii_lowercase();
-    known.contains(&gem)
-        || name == setting
-        || name.strip_suffix("_rails") == Some(setting)
-        || name.strip_prefix("rails_") == Some(setting)
+    let without_rails = name
+        .strip_suffix("_rails")
+        .or_else(|| name.strip_prefix("rails_"));
+    let mut settings: Vec<String> = known.iter().map(|name| name.to_string()).collect();
+    settings.extend(without_rails.map(str::to_string));
+    settings.push(name);
+    settings.retain(|setting| !BUILTIN.contains(&setting.as_str()));
+    settings
 }
 
 #[cfg(test)]
@@ -243,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_name_gems_without_their_rails_affix() {
+    fn gem_settings_drop_the_rails_affix() {
         for (setting, gem) in [
             ("letter_opener", "letter_opener"),
             ("web_console", "web-console"),
@@ -252,7 +265,10 @@ mod tests {
             ("semantic_logger", "rails_semantic_logger"),
             ("ses_v2", "aws-actionmailer-ses"),
         ] {
-            assert!(setting_names_gem(setting, gem), "{setting} -> {gem}");
+            assert!(
+                gem_settings(gem).iter().any(|name| name == setting),
+                "{setting} -> {gem}"
+            );
         }
         for (setting, gem) in [
             ("letter_opener", "letter_opener_web"),
@@ -260,7 +276,10 @@ mod tests {
             ("async", "async"),
             ("logger", "logger"),
         ] {
-            assert!(!setting_names_gem(setting, gem), "{setting} -> {gem}");
+            assert!(
+                !gem_settings(gem).iter().any(|name| name == setting),
+                "{setting} -> {gem}"
+            );
         }
     }
 

@@ -1,0 +1,48 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    actionpack (7.1.0)
+    backport (1.2.0)
+    benchmark-ips (2.13.0)
+    derailed_benchmarks (2.1.2)
+      benchmark-ips (~> 2)
+    flatware (2.3.2)
+    flatware-rspec (2.3.2)
+      flatware (= 2.3.2)
+    guard (2.18.1)
+    guard-rspec (4.7.3)
+      guard (~> 2.1)
+      rspec (>= 2.99.0, < 4.0)
+    rails (7.1.0)
+      actionpack (= 7.1.0)
+      railties (= 7.1.0)
+    railties (7.1.0)
+      actionpack (= 7.1.0)
+    responders (3.1.1)
+      actionpack (>= 5.2)
+      railties (>= 5.2)
+    rspec (3.13.0)
+      rspec-core (~> 3.13.0)
+    rspec-core (3.13.0)
+    rspec-rails (6.1.0)
+      actionpack (>= 6.1)
+      rspec-core (~> 3.13)
+    sentry-rails (5.17.0)
+      railties (>= 5.0)
+      sentry-ruby (~> 5.17.0)
+    sentry-ruby (5.17.0)
+    solargraph (0.50.0)
+      backport (~> 1.2)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  derailed_benchmarks
+  flatware-rspec
+  guard-rspec
+  rails
+  responders
+  rspec-rails
+  sentry-rails
+  solargraph

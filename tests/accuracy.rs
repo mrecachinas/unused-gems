@@ -350,6 +350,40 @@ fn explicit_gemfiles_merge_monorepo_declarations() {
 }
 
 #[test]
+fn unrelated_installed_gems_own_nothing_in_a_locked_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let gem_home = dir.path().join("gem-home");
+    for (path, content) in [
+        (project.join("Gemfile"), "gem 'acme-widget-tools'\n"),
+        (
+            project.join("Gemfile.lock"),
+            "GEM\n  specs:\n    acme-widget-tools (1.0.0)\n",
+        ),
+        (project.join("app.rb"), "Acme::Widget.build\n"),
+        (
+            gem_home.join("gems/acme-1.0.0/lib/acme.rb"),
+            "module Acme\nend\n",
+        ),
+        (
+            gem_home.join("gems/acme-widget-tools-1.0.0/lib/acme-widget-tools.rb"),
+            "",
+        ),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_unused-gems"))
+        .args(["--quiet", "--no-cache"])
+        .arg(&project)
+        .env("GEM_HOME", &gem_home)
+        .env("GEM_PATH", &gem_home)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
 fn locked_versions_prevent_require_and_module_false_positives_and_negatives() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");

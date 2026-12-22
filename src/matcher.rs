@@ -117,6 +117,17 @@ impl<'a> MatchIndexes<'a> {
     }
 }
 
+/// Very short constants (`Cli`, `Api`) are rarely about a gem, unless they are
+/// its name (`jwt`), one of its words (`Pry` for pry-rails) or curated (`Zip`
+/// for rubyzip).
+fn is_distinctive(constant: &str, gem: &str) -> bool {
+    constant.len() >= 4
+        || gem.replace(['-', '_'], "").eq_ignore_ascii_case(constant)
+        || (constant.len() >= 2 && gem.split('-').any(|s| s.eq_ignore_ascii_case(constant)))
+        || crate::known::module_names_for(gem)
+            .is_some_and(|names| names.iter().any(|n| n.eq_ignore_ascii_case(constant)))
+}
+
 /// Build a single GemResult for one gem entry against the shared indexes.
 fn build_gem_result(gem_entry: &GemEntry, indexes: &MatchIndexes<'_>, detailed: bool) -> GemResult {
     let mut found_files: HashSet<&str> = HashSet::new();
@@ -151,22 +162,7 @@ fn build_gem_result(gem_entry: &GemEntry, indexes: &MatchIndexes<'_>, detailed: 
 
     for mod_pattern in &gem_entry.module_names {
         let mod_down = mod_pattern.to_ascii_lowercase();
-        // Skip very short module names that cause false positives (e.g., "Cli", "Api")
-        // UNLESS they match the gem name exactly (e.g. "aws", "jwt", "csv"),
-        // its de-punctuated form, or any of its hyphen segments (>= 2 chars).
-        // This lets `Pry` match `pry-rails` / `pry-byebug` / `pry-rescue`.
-        if mod_down.len() < 4
-            && !gem_entry.name.eq_ignore_ascii_case(&mod_down)
-            && !gem_entry
-                .name
-                .replace(['-', '_'], "")
-                .eq_ignore_ascii_case(&mod_down)
-            && !(mod_down.len() >= 2
-                && gem_entry
-                    .name
-                    .split('-')
-                    .any(|s| s.eq_ignore_ascii_case(&mod_down)))
-        {
+        if !is_distinctive(&mod_down, &gem_entry.name) {
             continue;
         }
 

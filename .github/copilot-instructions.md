@@ -24,6 +24,7 @@ Parse Gemfile (ruby-prism AST)
   → Match gem usage against scan results
   → Scan scripts (Makefile, Dockerfile, CI configs)
   → [lazy] Only unresolved gems: discover module names (+ vendor/cache listing for uninstalled gems) → re-match
+  → [lazy] Still unresolved: credit gems for undeclared dependencies that only they bring in (dependencies.rs)
   → Apply ignore file (.unused_gems.yml)
   → Parse Gemfile.lock / gems.locked (transitive dep counts)
   → Output (text/json/github) or diff against baseline
@@ -61,7 +62,9 @@ Parse Gemfile (ruby-prism AST)
 
 **Require path resolution is multi-layered:** (1) introspect the installed gem (require dirs from `<base>/specifications/<full_name>.gemspec` or the checkout's `*.gemspec`) UNIONed with (2) the curated `known::REQUIRE_PATHS` table; (3) heuristic name transforms (hyphen→slash/underscore) only when neither applies; (4) lazily, for uninstalled gems still unresolved, the real file listing of the `vendor/cache` `.gem` (bounded reads). Only `lib/*.rb` stems, folders named after the gem (incl. hyphen→slash like `rubocop/performance`) and folders with their own `<folder>.rb` that no other Gemfile gem claims are require roots; other folders are namespace extensions whose files are listed individually (so `solid_cache`'s `lib/active_support/` never claims `require "active_support"`).
 
-**Module names:** top-level declarations of `lib/<gem>.rb` (ruby-prism) ∪ `known::MODULE_NAMES` ∪ PascalCase heuristics. `introspect::NamespaceClaims` filters constants and prefix heuristics owned by another gem (Gemfile, installed, known table; longest prefix wins) or shared by a gem family (`Google::Cloud`), except namespaces of undeclared direct lockfile dependencies. Ruby core/stdlib constants are never used as evidence.
+**Module names:** top-level declarations of the gem's entry points (`lib/<gem>.rb`, other `lib/*.rb` roots, `require:` paths; ruby-prism) ∪ `known::MODULE_NAMES` ∪ names derived from the gem name (`introspect::own_module_forms`) and `require:` paths. Pure namespace wrappers (`module Google; module Cloud`) are dropped. `introspect::NamespaceClaims` filters constants and prefix heuristics owned by another gem (Gemfile, lockfile or, without one, installed gems; known table; longest prefix wins) or shared by a gem family (`Google::Cloud`). Ruby core constants are never discovered as evidence.
+
+**Undeclared dependencies:** a gem without evidence of its own is `Used` when a direct lockfile dependency that nothing else needed brings in is used (`Sentry.init` → sentry-rails). Never credit a dependency that a used gem also provides (`ActionController` → responders). Constants only count between gems related by name; requires, commands and settings always do.
 
 **Bundler.require handling:** When `Bundler.require(*Rails.groups)` is detected, only `:default` group gems are marked `BundlerRequired`. Dev/test-only gems without direct code references are reported as `Unused` unless `--rails-env` (comma-separated/repeatable) activates their groups.
 
