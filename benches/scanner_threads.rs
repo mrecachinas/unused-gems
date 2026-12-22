@@ -1,4 +1,4 @@
-//! Controlled 1/2/4/8/12-thread scanner benchmarks for issue #13.
+//! Controlled 1/2/4/6/8/12-thread scanner benchmarks for issue #13.
 //!
 //! Sweeps the walker fan-out at fixed thread counts via
 //! `scan_source_tree_with_threads` so results are directly comparable across
@@ -26,7 +26,7 @@ use tempfile::TempDir;
 
 use unused_gems::{cache, scanner};
 
-const THREAD_COUNTS: &[usize] = &[1, 2, 4, 8, 12];
+const THREAD_COUNTS: &[usize] = &[1, 2, 4, 6, 8, 12];
 
 struct Corpus {
     _dir: TempDir,

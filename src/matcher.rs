@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
+use crate::file_index::FileIndex;
 use crate::types::{Evidence, GemEntry, GemResult, GemStatus, ScanResults};
 
-/// Source module candidate: (original module name, files referencing it).
-type ModuleEntry<'a> = (&'a str, &'a HashSet<Arc<str>>);
+/// A name in the source and the files that use it.
+type Uses<'a> = (&'a str, &'a [Arc<str>]);
 
 fn require_root(path: &str) -> &str {
     path.strip_suffix(".rb").unwrap_or(path)
@@ -25,8 +26,8 @@ fn longest_root<'a>(
 /// Shared indexes built once from scan results and reused across all gem matching.
 struct MatchIndexes<'a> {
     scan_results: &'a ScanResults,
-    prefix_map: HashMap<&'a str, Vec<(&'a str, &'a HashSet<String>)>>,
-    modules_by_root: HashMap<String, Vec<ModuleEntry<'a>>>,
+    prefix_map: HashMap<&'a str, Vec<Uses<'a>>>,
+    modules_by_root: HashMap<String, Vec<Uses<'a>>>,
     bundler_groups: &'a HashSet<String>,
     bundler_require_all: bool,
 }
@@ -39,10 +40,10 @@ fn lower_top_segment(name: &str) -> String {
 /// (lowercased) top segment. Lowercases into a stack buffer so the common
 /// non-matching module costs one hash lookup and no allocation.
 fn index_modules<'a>(
-    modules: &'a HashMap<String, HashSet<Arc<str>>>,
+    modules: &'a FileIndex,
     wanted: HashSet<String>,
     gems: &[GemEntry],
-) -> HashMap<String, Vec<ModuleEntry<'a>>> {
+) -> HashMap<String, Vec<Uses<'a>>> {
     const BUF_LEN: usize = 128;
     if wanted.is_empty() {
         return HashMap::new();
@@ -58,7 +59,7 @@ fn index_modules<'a>(
         .map(|name| name.to_ascii_lowercase())
         .collect();
     let max_len = wanted.iter().map(String::len).max().unwrap_or(0);
-    let hits: Vec<(&String, ModuleEntry<'a>)> = modules
+    let hits: Vec<(&String, Uses<'a>)> = modules
         .par_iter()
         .filter_map(|(name, files)| {
             let top = name.split("::").next().unwrap_or(name);
@@ -75,10 +76,10 @@ fn index_modules<'a>(
             }
             let lowered = name.to_ascii_lowercase();
             let root = longest_root(&lowered, "::", &roots)?;
-            Some((roots.get(root)?, (name.as_str(), files)))
+            Some((roots.get(root)?, (&**name, &files[..])))
         })
         .collect();
-    let mut by_root: HashMap<String, Vec<ModuleEntry<'a>>> = HashMap::new();
+    let mut by_root: HashMap<String, Vec<Uses<'a>>> = HashMap::new();
     for (key, entry) in hits {
         by_root.entry(key.clone()).or_default().push(entry);
     }
@@ -91,13 +92,10 @@ impl<'a> MatchIndexes<'a> {
             .iter()
             .flat_map(|gem| gem.require_paths.iter().map(|p| require_root(p)))
             .collect();
-        let mut prefix_map: HashMap<&str, Vec<(&str, &HashSet<String>)>> = HashMap::new();
+        let mut prefix_map: HashMap<&str, Vec<Uses<'_>>> = HashMap::new();
         for (req_name, files) in &scan_results.requires {
             if let Some(root) = longest_root(require_root(req_name), "/", &roots) {
-                prefix_map
-                    .entry(root)
-                    .or_default()
-                    .push((req_name.as_str(), files));
+                prefix_map.entry(root).or_default().push((req_name, files));
             }
         }
 
@@ -152,7 +150,7 @@ fn build_gem_result(gem_entry: &GemEntry, indexes: &MatchIndexes<'_>, detailed: 
                     }
                     evidence.push(Evidence::Require {
                         path: req_name.to_string(),
-                        file: f.clone(),
+                        file: f.to_string(),
                     });
                     found_files.insert(f);
                 }
@@ -256,6 +254,7 @@ pub fn match_gem_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_index;
 
     fn gem(name: &str, require_paths: &[&str], module_names: &[&str]) -> GemEntry {
         GemEntry {
@@ -271,26 +270,19 @@ mod tests {
     }
 
     fn scan(requires: &[(&str, &str)], modules: &[(&str, &str)]) -> ScanResults {
-        let mut req_map: HashMap<String, HashSet<String>> = HashMap::new();
-        for (name, file) in requires {
-            req_map
-                .entry(name.to_string())
-                .or_default()
-                .insert(file.to_string());
-        }
-        let mut mod_map: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
-        for (name, file) in modules {
-            mod_map
-                .entry(name.to_string())
-                .or_default()
-                .insert(Arc::from(*file));
-        }
+        let index = |uses: &[(&str, &str)]| {
+            let mut index = FileIndex::default();
+            for (name, file) in uses {
+                file_index::add_use(&mut index, name, &Arc::from(*file));
+            }
+            index
+        };
         ScanResults {
             config_files: HashMap::new(),
             rails: Vec::new(),
             file_owners: HashMap::new(),
-            requires: req_map,
-            modules: mod_map,
+            requires: index(requires),
+            modules: index(modules),
             bundler_groups: HashSet::new(),
             bundler_require_all: false,
             script_files: Vec::new(),
@@ -511,9 +503,9 @@ mod tests {
         assert_eq!(indexes.modules_by_root.len(), 1);
         assert_eq!(
             indexes.modules_by_root["graphql::batch"],
-            vec![(
+            [(
                 "Graphql::Batch::Loader",
-                &scan.modules["Graphql::Batch::Loader"]
+                &scan.modules["Graphql::Batch::Loader"][..]
             )]
         );
         let results = match_gem_usage(&gems, &scan);

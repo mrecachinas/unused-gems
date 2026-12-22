@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::file_index::FileIndex;
+
 #[derive(Debug, Clone, Default)]
 pub struct GemEntry {
     pub name: String,
@@ -148,13 +150,13 @@ pub enum GemSource {
 
 #[derive(Debug, Clone, Default)]
 pub struct FileResult {
-    pub rel_path: String,
+    pub rel_path: Arc<str>,
     /// Local path gems whose implementation directories contain this file.
     /// Recomputed during each walk, not persisted in the content cache.
     pub owners: Vec<String>,
     pub requires: Vec<String>,
     /// Unique constant names referenced by this file (reused for cache entries).
-    pub modules: Vec<String>,
+    pub modules: Vec<Arc<str>>,
     pub bundler_groups: Vec<String>,
     pub bundler_require_all: bool,
     pub rails: Vec<RailsFact>,
@@ -182,8 +184,8 @@ pub enum RailsFact {
 
 #[derive(Debug, Default)]
 pub struct ScanResults {
-    pub requires: HashMap<String, HashSet<String>>,
-    pub modules: HashMap<String, HashSet<Arc<str>>>,
+    pub requires: FileIndex,
+    pub modules: FileIndex,
     pub file_owners: HashMap<String, Vec<String>>,
     pub bundler_groups: HashSet<String>,
     pub bundler_require_all: bool,

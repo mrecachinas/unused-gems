@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod cache;
 pub mod dependencies;
 pub mod diff;
+pub mod file_index;
 pub mod gemfile;
 pub mod ignore;
 pub mod introspect;
