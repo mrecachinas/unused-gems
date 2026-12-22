@@ -176,7 +176,7 @@ flowchart TD
 
 ### Bundler.require
 
-`Bundler.require` accepts explicit symbol or string group names, including literal array splats and multiline parenthesized calls. These names are not file requires. Calls inside a local path gem do not activate groups for the host application. When `Bundler.require(*Rails.groups)` is detected, only `:default` gems are considered auto-required unless `--rails-env` activates more groups. Dev/test-only gems with no direct reference are therefore reported as `unused` by default.
+`Bundler.require` accepts explicit symbol or string group names, including literal array splats and multiline calls. Statement modifiers and enclosing blocks (`Bundler.require if defined?(Bundler)`) are not arguments. Group names are not file requires. Calls inside a local path gem do not activate groups for the host application. When `Bundler.require(*Rails.groups)` is detected, only `:default` gems are considered auto-required unless `--rails-env` activates more groups. Dev/test-only gems with no direct reference are therefore reported as `unused` by default.
 
 A gem is auto-required when **any** of its declarations:
 
@@ -287,7 +287,7 @@ Module names are the union of:
 
 ### Byte scanners
 
-Scanners use `memchr::memmem::Finder` (SIMD) and per-file dedup over borrowed `&[u8]` before touching shared maps. Heredoc terminators are indexed once per file on demand, with separate lookups for plain and indentation-tolerant delimiters. Prism disambiguates potential plain heredocs from appends to local variables.
+Scanners use `memchr::memmem::Finder` (SIMD) and per-file dedup over borrowed `&[u8]` before touching shared maps. Heredoc terminators are indexed once per file on demand, with separate lookups for plain and indentation-tolerant delimiters. Prism disambiguates potential plain heredocs from appends to local variables. `source_kind` classifies files by extension or name, including plain Ruby templates (`*.axlsx`, `*.prawn`, `*.arb`) and DSL files such as `Dangerfile`, `Fastfile` and `.simplecov`.
 
 What is ignored:
 
@@ -297,6 +297,7 @@ What is ignored:
 | Ruby (incl. extensionless Ruby-shebang scripts) | `=begin`/`=end`, heredoc bodies, string/regex/percent-literal interiors (except `#{}`), `__END__` data, inline comments |
 | Haml / Slim | Everything but attributes, `=` output, script lines (with `,`/`\` continuations) and `#{}` |
 | RuboCop / Standard YAML | Parsed with serde_yaml for `require`, `plugins`, `inherit_gem`; line-based fallback for ERB configs |
+| Other YAML | Everything but the items of `require:` and `plugins:` lists (e.g. Jekyll's `_config.yml`) |
 
 ### File cache
 

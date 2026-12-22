@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-const CACHE_VERSION: u32 = 13; // Re-scan literal self.require and Kernel.require receivers.
+const CACHE_VERSION: u32 = 14; // Re-scan after heredoc, backtick and Bundler.require fixes.
 const CACHE_FILE: &str = ".unused_gems_cache";
 
 #[derive(Serialize, Deserialize)]
