@@ -18,7 +18,7 @@ Set `BENCH=1` to log per-step timing via the `timed!` macro in main.rs.
 
 ```
 Parse Gemfile (ruby-prism AST)
-  → [parallel] Build gem index + Scan source tree (rayon::join)
+  → [parallel] Resolve platform + Build gem index | Scan source tree (rayon::join)
   → Resolve Rails config (database/cable/storage YAML + settings, attachment services and drivers collected during the walk)
   → Resolve require_paths per gem (parallel, multi-layer heuristics)
   → Match gem usage against scan results
@@ -57,7 +57,7 @@ Parse Gemfile (ruby-prism AST)
 
 **Walking:** Symlinks are followed (loops are skipped). `WalkOptions.project_dirs` holds the scan root and each analyzed Gemfile's directory; script paths, default skip directories and BUNDLE_PATH are relative to the innermost one, never to the scan root alone. Gem homes inside a project (a directory with `gems/` and `specifications/`) and Active Storage's `storage/ab/` directories are skipped. `--skip-dirs` entries match directory names, or paths relative to the scan root when they contain a separator (`app/legacy`).
 
-**Gem path discovery (introspect.rs `find_gem_paths`):** BUNDLE_PATH (`ruby/<api>` of the active Ruby, else newest) → GEM_PATH + GEM_HOME → filesystem probes for rbenv, rvm, mise, asdf, chruby and a version-manager `ruby` on PATH (each yields `<prefix>/lib/ruby/gems/<api>` + `~/.gem/ruby/<api>`) → `gem environment gempath` run in the project dir as a last resort. Installed versions are ordered with `Gem::Version` semantics (prereleases sort first).
+**Gem path discovery (introspect.rs `find_gem_paths`):** BUNDLE_PATH (`ruby/<api>` of the active Ruby, else newest) → GEM_PATH + GEM_HOME → filesystem probes for rbenv, rvm, mise, asdf, chruby and a version-manager `ruby` on PATH (each yields `<prefix>/lib/ruby/gems/<api>` + `~/.gem/ruby/<api>`) → `ruby -e 'puts Gem.path'` run in the project dir as a last resort. Never start Ruby on the common path: `platforms.rs` reads the version and platform from where the Ruby on PATH (or behind a shim) keeps its `rbconfig.rb`, and only runs JRuby, TruffleRuby and unusual installs. Installed versions are ordered with `Gem::Version` semantics (prereleases sort first).
 
 **Require path resolution is multi-layered:** (1) introspect the installed gem (require dirs from `<base>/specifications/<full_name>.gemspec` or the checkout's `*.gemspec`) UNIONed with (2) the curated `known::REQUIRE_PATHS` table; (3) heuristic name transforms (hyphen→slash/underscore) only when neither applies; (4) lazily, for uninstalled gems still unresolved, the real file listing of the `vendor/cache` `.gem` (bounded reads). Only `lib/*.rb` stems, folders named after the gem (incl. hyphen→slash like `rubocop/performance`) and folders with their own `<folder>.rb` that no other Gemfile gem claims are require roots; other folders are namespace extensions whose files are listed individually (so `solid_cache`'s `lib/active_support/` never claims `require "active_support"`).
 

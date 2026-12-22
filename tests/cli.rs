@@ -114,6 +114,44 @@ fn locked_platform_and_default_gems_are_found() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+#[cfg(unix)]
+#[test]
+fn platform_of_an_installed_ruby_is_known_without_starting_it() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    // Neither `ruby` can run, so any answer comes from the install itself.
+    write_files(
+        home.path(),
+        &[
+            (".rbenv/shims/ruby", ""),
+            (".rbenv/version", "3.4.1\n"),
+            (".rbenv/versions/3.3.4/bin/ruby", ""),
+            (
+                ".rbenv/versions/3.3.4/lib/ruby/3.3.0/x86_64-linux/rbconfig.rb",
+                "",
+            ),
+        ],
+    );
+    write_files(
+        project.path(),
+        &[
+            (".ruby-version", "3.3.4\n"),
+            (
+                "Gemfile",
+                "gem 'current', platforms: :ruby_33\ngem 'other', platforms: :ruby_34\n",
+            ),
+        ],
+    );
+    for bin in [".rbenv/shims", ".rbenv/versions/3.3.4/bin"] {
+        let mut command = unused_gems(project.path());
+        command.env_clear().env("HOME", home.path());
+        command.env("PATH", home.path().join(bin));
+        let expected = [("current", "unused"), ("other", "platform_excluded")];
+        let expected = expected.map(|(name, status)| (name.to_string(), status.to_string()));
+        assert_eq!(statuses(&mut command), BTreeMap::from(expected), "{bin}");
+    }
+}
+
 #[test]
 fn extremely_nested_code_does_not_overflow_the_stack() {
     let nested = |open: &str, close: &str| {

@@ -23,11 +23,10 @@ This document explains how `unused-gems` decides whether a gem is used. For inst
 ```mermaid
 flowchart TD
     GF["Parse Gemfile(s)<br/><i>gemfile.rs</i>"] --> LK["Parse lockfile(s)<br/><i>lockfile.rs</i>"]
-    LK --> PF["Drop declarations for<br/>other platforms<br/><i>platforms.rs</i>"]
-
-    PF --> J1{{"rayon::join"}}
-    J1 --> IDX["Find gem paths +<br/>build gem index<br/><i>introspect.rs</i>"]
-    J1 --> VC["Index vendor/cache<br/>.gem files"]
+    LK --> J1{{"rayon::join"}}
+    J1 --> PF["Resolve platform, drop<br/>other declarations<br/><i>platforms.rs</i>"]
+    PF --> IDX["Find gem paths +<br/>build gem index<br/><i>introspect.rs</i>"]
+    PF --> VC["Index vendor/cache<br/>.gem files"]
     J1 --> SCAN["Walk & scan source tree<br/><i>scanner.rs</i>"]
     SCAN --> CFG["Resolve Rails config<br/>(YAML adapters, storage services,<br/>settings, test drivers)"]
     IDX --> J2{{"rayon::join"}}
@@ -238,8 +237,10 @@ flowchart TD
     A["BUNDLE_PATH from .bundle/config or environment<br/>(ruby/API of active Ruby, else newest)"] --> B
     B["GEM_PATH + GEM_HOME"] --> C
     C["Version-manager probes:<br/>rbenv · rvm · mise · asdf · chruby · ruby on PATH<br/>→ PREFIX/lib/ruby/gems/API + ~/.gem/ruby/API"] --> D
-    D["gem environment gempath<br/>(run in project dir, last resort)"]
+    D["ruby -e 'puts Gem.path'<br/>(run in project dir, last resort)"]
 ```
+
+Starting Ruby takes longer than scanning most apps, so it is avoided where possible. When the Gemfile or lockfile depends on the platform, `platforms.rs` first looks for the `rbconfig.rb` of the `ruby` on `PATH`: `<prefix>/lib/ruby/3.4.0/x86_64-linux/` names both the version and the platform. rbenv, asdf and mise shims are resolved from their version files. Only other installs, such as JRuby and TruffleRuby, are asked by running them without RubyGems. All of this happens while the source tree is scanned.
 
 Installed versions are ordered with `Gem::Version` semantics (prereleases first). Lockfile versions and git revisions **constrain** which installation is introspected: if the locked version is missing, a warning is printed once and the gem falls back to curated metadata, heuristics and matching `vendor/cache` artifacts — never another installed version or a stale checkout. Without a lockfile, registry gems use the newest installed version.
 
