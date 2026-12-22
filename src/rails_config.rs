@@ -38,26 +38,51 @@ struct SettingsVisitor {
 
 impl Visit<'_> for SettingsVisitor {
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'_>) {
-        if let Some(path) = setting_path(node, 2) {
-            // A gem's railtie adds its own namespace: `config.lograge.enabled`.
-            if let [namespace, _] = &path[..] {
-                self.facts.push(RailsFact::Namespace(namespace.clone()));
-            }
-            let value = node
-                .arguments()
-                .filter(|_| node.is_attribute_write())
-                .and_then(|arguments| arguments.arguments().iter().next());
-            if let Some(value) = value {
-                self.record(&path, &value);
-            }
+        let name = node.name();
+        let name = name.as_slice();
+        if node.is_attribute_write() {
+            let arguments = node.arguments();
+            let value = arguments.and_then(|arguments| arguments.arguments().iter().next());
+            let attribute = name.strip_suffix(b"=").unwrap_or(name);
+            self.record(node.receiver(), attribute, value);
+        } else {
+            self.record(node.receiver(), name, None);
         }
         ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_call_operator_write_node(&mut self, node: &ruby_prism::CallOperatorWriteNode<'_>) {
+        self.record(node.receiver(), node.read_name().as_slice(), None);
+        ruby_prism::visit_call_operator_write_node(self, node);
+    }
+
+    fn visit_call_or_write_node(&mut self, node: &ruby_prism::CallOrWriteNode<'_>) {
+        let value = Some(node.value());
+        self.record(node.receiver(), node.read_name().as_slice(), value);
+        ruby_prism::visit_call_or_write_node(self, node);
+    }
+
+    fn visit_call_and_write_node(&mut self, node: &ruby_prism::CallAndWriteNode<'_>) {
+        let value = Some(node.value());
+        self.record(node.receiver(), node.read_name().as_slice(), value);
+        ruby_prism::visit_call_and_write_node(self, node);
     }
 }
 
 impl SettingsVisitor {
-    fn record(&mut self, path: &[String], value: &Node<'_>) {
+    /// Handles `receiver.name`, and `receiver.name = value` if there is one.
+    fn record(&mut self, receiver: Option<Node<'_>>, name: &[u8], value: Option<Node<'_>>) {
+        let Some(path) = setting_path(receiver, name, 2) else {
+            return;
+        };
         let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        // A gem's railtie adds its own namespace: `config.lograge.enabled`.
+        if let [namespace, _] = path[..] {
+            self.facts.push(RailsFact::Namespace(namespace.to_string()));
+        }
+        let Some(value) = value else {
+            return;
+        };
         let fact: fn(String) -> RailsFact = match path[..] {
             ["active_storage", "service"] => RailsFact::StorageService,
             ["cache_store"] | ["action_controller", "cache_store"] => RailsFact::CacheStore,
@@ -66,7 +91,7 @@ impl SettingsVisitor {
             _ => return,
         };
         let mut values = Vec::new();
-        possible_values(value, &mut values);
+        possible_values(&value, &mut values);
         for value in values {
             match value {
                 Some(value) => self.facts.push(fact(value)),
@@ -79,20 +104,19 @@ impl SettingsVisitor {
     }
 }
 
-/// `["active_storage", "service"]` for `config.active_storage.service = …`, also
+/// `["active_storage", "service"]` for `config.active_storage.service`, also
 /// through `Rails.application.config` or `Rails.configuration`. A local
 /// variable named `config` (`Devise.setup do |config|`) isn't Rails' own.
-/// `ActionMailer::Base.delivery_method = …` is the same as `config.action_mailer`.
+/// `ActionMailer::Base.delivery_method` is the same as `config.action_mailer`.
 /// Paths longer than `max_len` give `None`; every shorter part is a call of its own.
-fn setting_path(node: &ruby_prism::CallNode<'_>, max_len: usize) -> Option<Vec<String>> {
-    let name = String::from_utf8_lossy(node.name().as_slice()).into_owned();
-    let receiver = node.receiver();
-    let is_root = match (name.as_str(), &receiver) {
-        ("config", None) => true,
-        ("config", Some(receiver)) => receiver
-            .as_call_node()
-            .is_some_and(|call| call.name().as_slice() == b"application" && on_rails(&call)),
-        ("configuration", Some(_)) => on_rails(node),
+fn setting_path(receiver: Option<Node<'_>>, name: &[u8], max_len: usize) -> Option<Vec<String>> {
+    let is_root = match (name, &receiver) {
+        (b"config", None) => true,
+        (b"config", Some(receiver)) => receiver.as_call_node().is_some_and(|call| {
+            call.name().as_slice() == b"application"
+                && call.receiver().is_some_and(|node| is_rails(&node))
+        }),
+        (b"configuration", Some(receiver)) => is_rails(receiver),
         _ => false,
     };
     if is_root {
@@ -100,7 +124,11 @@ fn setting_path(node: &ruby_prism::CallNode<'_>, max_len: usize) -> Option<Vec<S
     }
     let receiver = receiver?;
     let mut path = if let Some(call) = receiver.as_call_node() {
-        setting_path(&call, max_len.checked_sub(1)?)?
+        setting_path(
+            call.receiver(),
+            call.name().as_slice(),
+            max_len.checked_sub(1)?,
+        )?
     } else {
         let constant = receiver.as_constant_path_node()?.location();
         match constant.as_slice() {
@@ -109,16 +137,12 @@ fn setting_path(node: &ruby_prism::CallNode<'_>, max_len: usize) -> Option<Vec<S
             _ => return None,
         }
     };
-    path.push(match name.strip_suffix('=') {
-        Some(attribute) if node.is_attribute_write() => attribute.to_string(),
-        _ => name,
-    });
+    path.push(String::from_utf8_lossy(name).into_owned());
     Some(path)
 }
 
-fn on_rails(call: &ruby_prism::CallNode<'_>) -> bool {
-    call.receiver()
-        .and_then(|receiver| receiver.as_constant_read_node())
+fn is_rails(node: &Node<'_>) -> bool {
+    node.as_constant_read_node()
         .is_some_and(|constant| constant.name().as_slice() == b"Rails")
 }
 
@@ -241,6 +265,9 @@ mod tests {
   config.action_mailer.delivery_method = ENV["REMOTE"] ? :letter_opener_web : :letter_opener
   config.active_job.queue_adapter = :good_job unless Rails.env.test?
   config.lograge.custom_payload { |controller| {} }
+  config.skylight.probes += %w[redis]
+  config.view_component.configuration
+  config.action_mailer.delivery_method ||= :postmark
 end
 ActionMailer::Base.delivery_method = :ses_v2
 "#;
@@ -251,12 +278,15 @@ ActionMailer::Base.delivery_method = :ses_v2
                 CacheStore("redis_cache_store".into()),
                 DeliveryMethod("letter_opener".into()),
                 DeliveryMethod("letter_opener_web".into()),
+                DeliveryMethod("postmark".into()),
                 DeliveryMethod("ses_v2".into()),
                 QueueAdapter("good_job".into()),
                 Namespace("action_controller".into()),
                 Namespace("action_mailer".into()),
                 Namespace("active_job".into()),
                 Namespace("lograge".into()),
+                Namespace("skylight".into()),
+                Namespace("view_component".into()),
             ]
         );
     }

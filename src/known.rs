@@ -161,7 +161,7 @@ pub const REQUIRE_PATHS: &[(&str, &[&str])] = &[
     ("skylight", &["skylight"]),
     ("solid_cable", &["solid_cable"]),
     ("solid_cache", &["solid_cache"]),
-    ("solid_queue", &["solid_queue"]),
+    ("solid_queue", &["solid_queue", "puma/plugin/solid_queue"]),
     ("spring", &["spring"]),
     (
         "spring-watcher-listen",
@@ -170,7 +170,10 @@ pub const REQUIRE_PATHS: &[(&str, &[&str])] = &[
     ("sqlite3", &["sqlite3"]),
     ("stackprof", &["stackprof"]),
     ("stimulus-rails", &["stimulus-rails"]),
-    ("tailwindcss-rails", &["tailwindcss-rails"]),
+    (
+        "tailwindcss-rails",
+        &["tailwindcss-rails", "puma/plugin/tailwindcss"],
+    ),
     ("thin", &["thin"]),
     ("timecop", &["timecop"]),
     ("turbo-rails", &["turbo-rails"]),
@@ -258,6 +261,7 @@ pub const MODULE_NAMES: &[(&str, &[&str])] = &[
     ("httpx", &["HTTPX"]),
     ("image_processing", &["ImageProcessing"]),
     ("importmap-rails", &["Importmap"]),
+    ("json-schema", &["JSON::Schema", "JSON::Validator"]),
     ("jwt", &["JWT"]),
     ("kaminari", &["Kaminari"]),
     ("mail", &["Mail"]),

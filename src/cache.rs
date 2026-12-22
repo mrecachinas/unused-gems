@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-const CACHE_VERSION: u32 = 15; // Rails settings replace the storage service list.
+const CACHE_VERSION: u32 = 16; // Browser specs, Puma plugins and `config.x.y += …`.
 const CACHE_FILE: &str = ".unused_gems_cache";
 
 #[derive(Serialize, Deserialize)]

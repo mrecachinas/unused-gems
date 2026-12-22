@@ -262,7 +262,7 @@ Inside a gem's `lib/`, only these become require roots:
 - folders named after the gem (including hyphen → slash, e.g. `rubocop/performance`),
 - folders with their own `<folder>.rb` that no other Gemfile gem claims.
 
-Other folders are **namespace extensions** whose files are listed individually. This is why `solid_cache`'s `lib/active_support/` never claims `require "active_support"`. A trailing `.rb` is optional for Ruby and YAML require entries. Ruby calls may be bare or use `self` or `Kernel` as the receiver. The most specific declared root wins: `rack/attack/configuration` credits `rack-attack`, not `rack`, when both are declared. The same rule applies to constant paths.
+Other folders are **namespace extensions** whose files are listed individually. This is why `solid_cache`'s `lib/active_support/` never claims `require "active_support"`. A trailing `.rb` is optional for Ruby and YAML require entries. Ruby calls may be bare or use `self` or `Kernel` as the receiver. `plugin :solid_queue` in `config/puma.rb` counts as a require of `puma/plugin/solid_queue`, which is what Puma does with it. The most specific declared root wins: `rack/attack/configuration` credits `rack-attack`, not `rack`, when both are declared. The same rule applies to constant paths.
 
 ### Module names
 
@@ -344,7 +344,7 @@ Rails loads many gems because of a setting, without any require or constant. Con
 | `queue` | `queue_adapter` in settings | Likewise: `:good_job`, `:sidekiq` |
 | `setting` | `config.<name>.…` in settings | Namespaces that a gem's railtie adds: `config.lograge`, `config.web_console`, `config.factory_bot` (factory_bot_rails) |
 | `file_watcher` | `ActiveSupport::EventedFileUpdateChecker` | Credits `listen` |
-| `system_test` | Files referencing `ActionDispatch::SystemTestCase` or `Capybara` | `ActionDispatch::SystemTestCase` credits `capybara`; `driven_by :selenium`, `Capybara.default_driver`/`javascript_driver = :selenium_*`, `Capybara::Selenium::Driver`, `:cuprite`, … credit the driver gem |
+| `system_test` | Files referencing `ActionDispatch::SystemTestCase` or `Capybara`, and RSpec's `type: :system` or `type: :feature` (given, or implied by `spec/system/` and `spec/features/`) | `ActionDispatch::SystemTestCase` and those specs credit `capybara`; `driven_by :selenium`, `Capybara.default_driver`/`javascript_driver = :selenium_*`, `Capybara::Selenium::Driver`, `:cuprite`, … credit the driver gem |
 
 Settings are read from the Prism AST. Conditional values (`ENV["S3"] ? :amazon : :local`) count for every branch, and `config` must be Rails' own: a block parameter, as in `Devise.setup do |config|`, isn't.
 
@@ -454,6 +454,6 @@ cargo test --test accuracy           # end-to-end fixtures
 | `tests/accuracy.rs` | End-to-end fixtures in `tests/accuracy_fixtures/` (see its README) |
 | `tests/gemfile_semantics.rs` | Bundler-compatible Gemfile behavior |
 | `tests/script_formats.rs` | Script and CI format detection |
-| `tests/cli.rs` | Command line behavior: closed pipes, monorepos |
+| `tests/cli.rs` | Whole runs: closed pipes, monorepos, installed Rubies and gem platforms, extreme nesting |
 | `tests/benchmark_path.rs` | Benchmark binary path resolution |
 | Unit tests | Edge cases per module: inline comments, heredocs, YAML comments, group handling, gemspec detection |

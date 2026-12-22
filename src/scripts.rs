@@ -1093,6 +1093,7 @@ static KNOWN_EXECUTABLES: &[(&str, &[&str])] = &[
     ("erblint", &["erb_lint"]),
     ("erd", &["rails-erd"]),
     ("fastlane", &["fastlane"]),
+    ("grpc_tools_ruby_protoc", &["grpc-tools"]),
     ("foreman", &["foreman"]),
     ("good_job", &["good_job"]),
     ("guard", &["guard"]),

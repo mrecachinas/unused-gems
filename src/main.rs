@@ -1120,23 +1120,28 @@ fn scan_implicit_drivers(scan: &types::ScanResults) -> Vec<ConfigEvidence> {
         }
     }
     for (file, fact) in &scan.rails {
-        if let types::RailsFact::Driver(driver) = fact {
-            let gem = match driver.as_str() {
-                d if d.starts_with("selenium") => "selenium-webdriver",
-                "cuprite" => "cuprite",
-                "apparition" => "apparition",
-                "poltergeist" => "poltergeist",
-                "webkit" => "capybara-webkit",
-                "playwright" => "capybara-playwright-driver",
-                _ => continue,
-            };
-            found.push(ConfigEvidence {
-                gem: gem.to_string(),
-                adapter: driver.clone(),
-                kind: "system_test",
-                source: file.clone(),
-            });
-        }
+        let (gem, adapter) = match fact {
+            types::RailsFact::BrowserSpec(reason) => ("capybara", reason),
+            types::RailsFact::Driver(driver) => {
+                let gem = match driver.as_str() {
+                    d if d.starts_with("selenium") => "selenium-webdriver",
+                    "cuprite" => "cuprite",
+                    "apparition" => "apparition",
+                    "poltergeist" => "poltergeist",
+                    "webkit" => "capybara-webkit",
+                    "playwright" => "capybara-playwright-driver",
+                    _ => continue,
+                };
+                (gem, driver)
+            }
+            _ => continue,
+        };
+        found.push(ConfigEvidence {
+            gem: gem.to_string(),
+            adapter: adapter.clone(),
+            kind: "system_test",
+            source: file.clone(),
+        });
     }
     found
 }
@@ -1882,6 +1887,12 @@ config.active_storage.service = :amazon
                     "Capybara.register_driver(:chrome) { |app| Capybara::Selenium::Driver.new(app) }\n",
                 ),
                 (
+                    "spec/support/system.rb",
+                    "RSpec.configure do |config|\n  config.before(:each, type: :system) do\n    driven_by :cuprite\n  end\nend\n",
+                ),
+                ("spec/features/login_spec.rb", "RSpec.describe('Login') {}\n"),
+                ("app/message.rb", "Message.create(type: :system)\n"),
+                (
                     development,
                     "Rails.application.configure do\n  config.file_watcher = ActiveSupport::EventedFileUpdateChecker\n  config.action_mailer.delivery_method = :letter_opener\n  config.active_job.queue_adapter = :async\n  config.web_console.permissions = '10.0.0.0/8'\nend\n",
                 ),
@@ -1893,6 +1904,24 @@ config.active_storage.service = :amazon
                     "ActionDispatch::SystemTestCase",
                     "system_test",
                     test_case,
+                ),
+                (
+                    "capybara",
+                    "spec/features",
+                    "system_test",
+                    "spec/features/login_spec.rb",
+                ),
+                (
+                    "capybara",
+                    "type: :system",
+                    "system_test",
+                    "spec/support/system.rb",
+                ),
+                (
+                    "cuprite",
+                    "cuprite",
+                    "system_test",
+                    "spec/support/system.rb",
                 ),
                 ("letter_opener", "letter_opener", "mailer", development),
                 (

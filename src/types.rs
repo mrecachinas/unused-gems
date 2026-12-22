@@ -166,6 +166,9 @@ pub enum RailsFact {
     CacheStore(String),
     /// Capybara or system test driver.
     Driver(String),
+    /// What makes rspec-rails load Capybara for a file: `type: :system` or its
+    /// directory.
+    BrowserSpec(String),
     /// Active Storage service selected by `config.active_storage.service` (one
     /// fact per possible value) or an attachment's `service:` option.
     StorageService(String),

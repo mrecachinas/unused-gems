@@ -3728,6 +3728,17 @@ fn scan_file_bytes_with(
         rails.extend(crate::rails_config::settings(bytes));
     }
 
+    if is_ruby && is_puma_config(Path::new(&rel_path)) {
+        // `plugin :solid_queue` requires `puma/plugin/solid_queue`.
+        static PLUGIN_RE: Lazy<BytesRegex> =
+            Lazy::new(|| BytesRegex::new(r#"(?m)^[ \t]*(plugin)[ \t(]+[:"'](\w+)"#).unwrap());
+        for plugin in PLUGIN_RE.captures_iter(bytes) {
+            if !is_skipped(&mask, plugin.get(1).unwrap().start()) {
+                let name = String::from_utf8_lossy(&plugin[2]);
+                requires.push(format!("puma/plugin/{name}"));
+            }
+        }
+    }
     if has_ruby_scan_tokens {
         scan_requires_filtered(bytes, &mask, &mut requires);
         scan_autoloads_filtered(bytes, &mask, &mut requires);
@@ -3743,9 +3754,15 @@ fn scan_file_bytes_with(
         let mut names = FileModuleSet::default();
         collect_module_names(bytes, &mask, &mut names);
         collect_middleware_refs(bytes, &mask, &mut names);
+        let browser_spec = is_ruby
+            .then(|| browser_spec(Path::new(&rel_path), bytes, &mask))
+            .flatten();
+        let runs_browser = browser_spec.is_some();
+        rails.extend(browser_spec.map(RailsFact::BrowserSpec));
         if (memmem::find(bytes, b"driven_by").is_some()
             || memmem::find(bytes, b"_driver").is_some())
-            && (names.contains(b"ActionDispatch::SystemTestCase".as_slice())
+            && (runs_browser
+                || names.contains(b"ActionDispatch::SystemTestCase".as_slice())
                 || names
                     .iter()
                     .any(|n| *n == b"Capybara" || n.starts_with(b"Capybara::")))
@@ -3809,6 +3826,43 @@ fn scan_file_bytes_with(
         bundler_require_all,
         rails,
     })
+}
+
+/// `config/puma.rb` and `config/puma/production.rb`.
+fn is_puma_config(path: &Path) -> bool {
+    let mut names = path.ancestors().filter_map(Path::file_name);
+    let (file, parent, grandparent) = (names.next(), names.next(), names.next());
+    let config = Some(std::ffi::OsStr::new("config"));
+    (file == Some("puma.rb".as_ref()) && parent == config)
+        || (parent == Some("puma".as_ref()) && grandparent == config)
+}
+
+/// Why rspec-rails loads Capybara for a spec or support file: `type: :system`
+/// or `type: :feature`, given or inferred from the directory.
+fn browser_spec(path: &Path, bytes: &[u8], mask: &[u8]) -> Option<String> {
+    static TYPE_RE: Lazy<BytesRegex> = Lazy::new(|| {
+        BytesRegex::new(concat!(
+            r"\b(?:describe|context|feature|scenario|before|after|around|include|extend)\b",
+            r"[^\n]*?[ ,(](type:|:type[ \t]*=>)[ \t]*:(system|feature)\b"
+        ))
+        .unwrap()
+    });
+    let names = path.ancestors().filter_map(Path::file_name);
+    if !names.clone().skip(1).any(|name| name == "spec") {
+        return None;
+    }
+    let mut dirs = names.clone().skip(1).zip(names.skip(2));
+    if let Some((dir, _)) =
+        dirs.find(|(dir, parent)| *parent == "spec" && (*dir == "system" || *dir == "features"))
+    {
+        return Some(format!("spec/{}", dir.to_string_lossy()));
+    }
+    if memmem::find(bytes, b":system").is_none() && memmem::find(bytes, b":feature").is_none() {
+        return None;
+    }
+    let mut types = TYPE_RE.captures_iter(bytes);
+    let found = types.find(|found| !is_skipped(mask, found.get(1).unwrap().start()))?;
+    Some(format!("type: :{}", String::from_utf8_lossy(&found[2])))
 }
 
 /// `.rubocop.yml`, `.rubocop_todo.yml`, `rubocop-*.yml`, `.standard.yml`, ...
@@ -5321,6 +5375,26 @@ require 'data_only'
         let mut modules = HashMap::new();
         let result = scan_file_bytes("bin/tool", "", bytes, &mut modules).unwrap();
         assert_eq!(result.requires, vec!["real"]);
+    }
+
+    #[test]
+    fn puma_plugins_are_requires() {
+        let mut modules = HashMap::new();
+        let source = b"port 3000\nplugin :tmp_restart\n  plugin 'solid_queue' if ENV['X']\n# plugin :commented\n";
+        for (path, expected) in [
+            (
+                "config/puma.rb",
+                vec!["puma/plugin/tmp_restart", "puma/plugin/solid_queue"],
+            ),
+            (
+                "apps/api/config/puma/production.rb",
+                vec!["puma/plugin/tmp_restart", "puma/plugin/solid_queue"],
+            ),
+            ("lib/puma.rb", vec![]),
+        ] {
+            let result = scan_file_bytes(path, "", source, &mut modules);
+            assert_eq!(result.unwrap().requires, expected, "{path}");
+        }
     }
 
     #[test]

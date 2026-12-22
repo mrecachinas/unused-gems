@@ -110,6 +110,8 @@ pub fn storage_gem(service: &str, overrides: &AdapterOverrides) -> Option<String
             "S3" | "AmazonS3" => Some("aws-sdk-s3".to_string()),
             "GCS" | "Google" => Some("google-cloud-storage".to_string()),
             "AzureStorage" => Some("azure-storage-blob".to_string()),
+            "AzureBlob" => Some("azure-blob".to_string()),
+            "Cloudinary" => Some("cloudinary".to_string()),
             "Disk" | "Mirror" => None,
             _ => None,
         })
