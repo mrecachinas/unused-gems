@@ -180,4 +180,6 @@ BENCH=1 cargo run -- path/to/project   # per-stage timings
 
 A [dev container](.devcontainer/devcontainer.json) (VS Code, Codespaces) ships stable Rust with clippy/rustfmt, the 1.88.0 MSRV toolchain (`cargo +1.88.0 build --locked`), the libclang that `ruby-prism`'s bindgen build needs, and Ruby + Bundler for scanning real projects. `target/` lives on a container volume.
 
+Pull requests run rustfmt, Clippy, and tests on stable Rust on Linux. Pushes to `main`, `v*` tags, and manual CI runs also test on macOS and Windows, check the MSRV, and build in release mode. Only `v*` tag pushes trigger the separate publishing workflow.
+
 Architecture, module map and detailed semantics live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
