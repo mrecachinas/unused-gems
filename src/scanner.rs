@@ -1282,7 +1282,7 @@ fn heredoc_openers(bytes: &[u8]) -> HashSet<usize> {
                 .opening_loc()
                 .filter(|l| l.as_slice().starts_with(b"<<"))
             {
-                self.0.insert(loc.start_offset());
+                self.0.insert(loc.start() as usize);
             }
         }
         fn visit_interpolated_string_node(
@@ -1293,7 +1293,7 @@ fn heredoc_openers(bytes: &[u8]) -> HashSet<usize> {
                 .opening_loc()
                 .filter(|l| l.as_slice().starts_with(b"<<"))
             {
-                self.0.insert(loc.start_offset());
+                self.0.insert(loc.start() as usize);
             }
             ruby_prism::visit_interpolated_string_node(self, node);
         }

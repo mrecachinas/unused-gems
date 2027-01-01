@@ -142,8 +142,8 @@ fn eval_gemfile_file(ctx: &mut ParseCtx, path: &Path, scope: &DslScope) {
         eprintln!(
             "Error: Could not parse Gemfile {}:{}: {}",
             path.display(),
-            line_of(&source, error.location().start_offset()),
-            error.message()
+            line_of(&source, error.location().start() as usize),
+            String::from_utf8_lossy(error.message())
         );
         std::process::exit(2);
     }
@@ -289,7 +289,7 @@ impl GemfileVisitor<'_, '_> {
             file: Some(self.gemfile_path.clone()),
             line: Some(
                 self.newlines
-                    .partition_point(|&i| i < node.location().start_offset())
+                    .partition_point(|&i| i < node.location().start() as usize)
                     + 1,
             ),
         };
@@ -455,7 +455,7 @@ impl GemfileVisitor<'_, '_> {
         // all platforms, and development dependencies get only `development_group`.
         let line = self
             .newlines
-            .partition_point(|&i| i < node.location().start_offset())
+            .partition_point(|&i| i < node.location().start() as usize)
             + 1;
         register_gemspec(
             self.ctx,
@@ -1231,7 +1231,7 @@ impl Visit<'_> for GemspecVisitor<'_> {
                             if is_dev {
                                 let line = self
                                     .newlines
-                                    .partition_point(|&i| i < node.location().start_offset())
+                                    .partition_point(|&i| i < node.location().start() as usize)
                                     + 1;
                                 self.development_deps.push((dep, line));
                             }
