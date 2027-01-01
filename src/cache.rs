@@ -10,6 +10,12 @@ use crate::file_index::FxMap;
 
 const CACHE_VERSION: u32 = 17; // Entries refer to names by their position.
 const CACHE_FILE: &str = ".unused_gems_cache";
+// Fixed-width little-endian ints, matching the bincode 1.x format the version header check relies on.
+const BINCODE_CONFIG: bincode::config::Configuration<
+    bincode::config::LittleEndian,
+    bincode::config::Fixint,
+    bincode::config::NoLimit,
+> = bincode::config::legacy();
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CacheEntry {
@@ -78,8 +84,11 @@ impl FileCache {
         if let Ok(data) = std::fs::read(&cache_path) {
             // Check the fixed-width bincode header before decoding changed entry layouts.
             if data.starts_with(&CACHE_VERSION.to_le_bytes()) {
-                match bincode::deserialize::<CacheFile>(&data) {
-                    Ok(file) => {
+                match bincode::serde::borrow_decode_from_slice::<CacheFile, _>(
+                    &data,
+                    BINCODE_CONFIG,
+                ) {
+                    Ok((file, _)) => {
                         cache.names = file.names.into_iter().map(Arc::from).collect();
                         cache.entries = file.entries;
                     }
@@ -239,9 +248,9 @@ impl FileCache {
                 }
             };
             let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
-            let written = bincode::serialize_into(&mut writer, &cf)
+            let written = bincode::serde::encode_into_std_write(&cf, &mut writer, BINCODE_CONFIG)
                 .map_err(std::io::Error::other)
-                .and_then(|()| writer.flush());
+                .and_then(|_| writer.flush());
             drop(writer);
             let written = written.and_then(|()| std::fs::rename(&tmp_path, &self.cache_path));
             // Cache writes are best-effort (e.g. read-only checkouts).
@@ -467,7 +476,7 @@ mod tests {
                 m
             },
         };
-        let data = bincode::serialize(&cf).unwrap();
+        let data = bincode::serde::encode_to_vec(&cf, BINCODE_CONFIG).unwrap();
         std::fs::write(dir.path().join(CACHE_FILE), data).unwrap();
 
         let cache = FileCache::load(dir.path());
