@@ -806,7 +806,7 @@ fn mise_commands(rel_path: &str, content: &[u8]) -> Vec<String> {
             return Vec::new();
         }
     };
-    let config = match text.parse::<toml::Value>() {
+    let config = match text.parse::<toml::Table>() {
         Ok(config) => config,
         Err(error) => {
             eprintln!("Warning: cannot parse mise tasks in {rel_path}: {error}");
